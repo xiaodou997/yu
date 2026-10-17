@@ -52,11 +52,16 @@ final class FilePanel: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate 
     }
     private func children(_ item: Item) -> [Item] {
         if let cached = item.children { return cached }
+        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isPackageKey]
         let urls = (try? FileManager.default.contentsOfDirectory(at: item.url,
-            includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
-        let result = urls.map(Item.init).filter {
-            $0.directory || ["md", "markdown", "mdown", "txt"].contains($0.url.pathExtension.lowercased())
-        }.sorted {
+            includingPropertiesForKeys: Array(resourceKeys), options: [.skipsHiddenFiles])) ?? []
+        let result = urls.filter { url in
+            guard let values = try? url.resourceValues(forKeys: resourceKeys),
+                  values.isPackage != true else { return false }
+            if values.isDirectory == true { return true }
+            return values.isRegularFile == true
+                && ["md", "markdown", "mdown", "txt"].contains(url.pathExtension.lowercased())
+        }.map(Item.init).sorted {
             if $0.directory != $1.directory { return $0.directory }
             return $0.url.lastPathComponent.localizedStandardCompare($1.url.lastPathComponent) == .orderedAscending
         }
