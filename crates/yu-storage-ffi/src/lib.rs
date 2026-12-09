@@ -10019,8 +10019,31 @@ pub unsafe extern "C" fn yu_storage_session_revision(
     YU_STORAGE_OK
 }
 
+/// Reads the live in-memory dirty flag without inspecting the disk.
+///
+/// # Safety
+/// `session` must be null or a live handle and `output` must be writable when
+/// non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yu_storage_session_is_dirty(
+    session: *const YuStorageSession,
+    output: *mut u8,
+) -> i32 {
+    if output.is_null() {
+        return YU_STORAGE_NULL_POINTER;
+    }
+    // Unknown state must not be mistaken for a clean document.
+    unsafe { *output = 1 };
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return YU_STORAGE_NULL_POINTER;
+    };
+    unsafe { *output = u8::from(session.session.is_dirty()) };
+    YU_STORAGE_OK
+}
+
 /// Reads document state including an explicit disk fingerprint comparison.
-/// Use `yu_storage_session_revision` for high-frequency geometry/input queries.
+/// Use `yu_storage_session_revision` and `yu_storage_session_is_dirty` for
+/// callers that only need those in-memory facts.
 ///
 /// # Safety
 /// `session` must be live and `output` must be writable.

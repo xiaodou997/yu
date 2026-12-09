@@ -1521,6 +1521,14 @@ final class StorageBridge {
         return cachedState
     }
 
+    /// Rust owns the unsaved-change predicate. A failed query must not allow
+    /// callers to discard local content as if the session were clean.
+    var isDirty: Bool {
+        var value: UInt8 = 1
+        guard yu_storage_session_is_dirty(handle, &value) == StorageStatus.ok else { return true }
+        return value != 0
+    }
+
     /// The live canonical Revision, without the full state's disk inspection.
     var revision: UInt64 {
         var value: UInt64 = 0

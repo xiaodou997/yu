@@ -3317,11 +3317,11 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         if menuItem.action == #selector(exportHTMLFromMenu(_:)) || menuItem.action == #selector(exportPDFFromMenu(_:)) || menuItem.action == #selector(exportPNGFromMenu(_:)) { return htmlExport?.isRunning != true && printing?.isRunning != true }
         if menuItem.action == #selector(editImagePropertiesFromMenu(_:)) { return textView.canEditImage() }
         if menuItem.action == #selector(insertImageFromMenu(_:)) { return textView.isEditable }
-        let state = bridge.state
         if menuItem.action == #selector(saveFromMenu(_:)) {
-            return state.dirty || persistence.isUntitled || bridge.composition.active
+            return bridge.isDirty || persistence.isUntitled || bridge.composition.active
         }
         if menuItem.action == #selector(reloadFromMenu(_:)) {
+            let state = bridge.state
             return !state.dirty && state.disk != .unchanged
         }
         if menuItem.action == #selector(zoomInFromMenu(_:)) { return readingZoom < 3 }
@@ -3990,7 +3990,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.identifier = NSUserInterfaceItemIdentifier(bridge.path)
             window.isRestorable = !launchSelfCheck && !next.persistence.isUntitled
                 && ProcessInfo.processInfo.environment["YU_VISUAL_CAPTURE_DIR"] == nil
-            window.isDocumentEdited = next.persistence.bridge.state.dirty
+            window.isDocumentEdited = next.persistence.bridge.isDirty
             window.invalidateRestorableState()
             next.applyDocumentSwitchPresentation(presentation)
             window.setFrame(preservedFrame, display: false)
@@ -4045,7 +4045,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 consideredRecoveryFiles.insert(record)
                 do {
                     let target = try StorageBridge.recoveryTarget(at: record)
-                    if let existing = existingWindow(for: target), documents[existing]?.persistence.bridge.state.dirty == true {
+                    if let existing = existingWindow(for: target), documents[existing]?.persistence.bridge.isDirty == true {
                         let alert = NSAlert()
                         alert.messageText = L10n.tr("Recovery Copy Kept")
                         alert.informativeText = L10n.format("“%@” currently has unsaved changes. Resolve that window first, then open the recovery copy from “File → Recover Unsaved Documents”.", existing.title)

@@ -111,7 +111,7 @@ final class NativeDocumentPersistence {
         var recoveryError: Error?
         do { try flushRecovery() } catch { recoveryError = error }
         guard allowAutosave, !isUntitled, !needsRecoveryReview, !bridge.composition.active,
-              bridge.state.dirty else {
+              bridge.isDirty else {
             if let recoveryError { notice = L10n.format("Could not write recovery copy: %@", recoveryError.localizedDescription) }
             onChange?()
             return
