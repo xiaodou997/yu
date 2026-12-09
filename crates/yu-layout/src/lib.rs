@@ -253,16 +253,47 @@ impl Default for HeightIndex {
 impl HeightIndex {
     pub fn new(heights: impl IntoIterator<Item = f32>) -> Result<Self, HeightIndexError> {
         let values = heights.into_iter().collect::<Vec<_>>();
+        let mut min_exponent = u32::MAX;
+        let mut max_exponent = 0_u32;
         for height in &values {
             validate_height(*height)?;
+            if *height > 0.0 {
+                // Subnormals share the smallest normal's binary unit.
+                let exponent = (height.to_bits() >> 23).max(1);
+                min_exponent = min_exponent.min(exponent);
+                max_exponent = max_exponent.max(exponent);
+            }
         }
+        // In units of the smallest f32 mantissa bit, the sum of all
+        // nonnegative heights needs at most 24 + exponent spread + ceil(log2(n))
+        // bits. When that fits in f64, every partial sum is exact and changing
+        // the addition order cannot change the existing Fenwick node values.
+        let sum_bits = f32::MANTISSA_DIGITS
+            + max_exponent.saturating_sub(min_exponent)
+            + (usize::BITS - values.len().saturating_sub(1).leading_zeros());
         let mut index = Self {
             tree: vec![0.0; values.len().saturating_add(1)],
             values,
         };
-        let values = index.values.clone();
-        for (position, height) in values.into_iter().enumerate() {
-            index.add(position, f64::from(height));
+        if sum_bits <= f64::MANTISSA_DIGITS {
+            // Linear Fenwick construction: each completed node contributes
+            // once to its parent.
+            for (offset, &height) in index.values.iter().enumerate() {
+                let position = offset + 1;
+                let sum = index.tree[position] + f64::from(height);
+                index.tree[position] = sum;
+                let parent = position.saturating_add(position.isolate_lowest_one());
+                if parent < index.tree.len() {
+                    index.tree[parent] += sum;
+                }
+            }
+        } else {
+            // Preserve the previous addition order for extreme dynamic
+            // ranges, without allocating a duplicate height vector.
+            for position in 0..index.values.len() {
+                let height = index.values[position];
+                index.add(position, f64::from(height));
+            }
         }
         Ok(index)
     }
@@ -379,6 +410,50 @@ fn validate_height(height: f32) -> Result<(), HeightIndexError> {
         Ok(())
     } else {
         Err(HeightIndexError::InvalidHeight(height.to_bits()))
+    }
+}
+
+#[cfg(test)]
+mod height_index_tests {
+    use super::*;
+
+    #[test]
+    fn construction_preserves_sequential_f64_nodes() {
+        let cases = [
+            vec![],
+            vec![0.0, -0.0, 0.0],
+            vec![f32::from_bits(1), f32::MIN_POSITIVE, 0.0],
+            vec![1.0, 0.0, 1.25, 14.1, 128.0, 0.0, 0.75],
+            // Reassociation can change the sum when small heights are
+            // added to a value this large. Keep the sequential fallback.
+            vec![9_007_199_254_740_992.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            vec![f32::MAX, f32::from_bits(1), 1.0, 0.0],
+            (0..4097).map(|i| (i % 257) as f32 / 8.0).collect(),
+        ];
+        for values in cases {
+            let mut sequential = HeightIndex {
+                tree: vec![0.0; values.len() + 1],
+                values: values.clone(),
+            };
+            for (position, &height) in values.iter().enumerate() {
+                sequential.add(position, f64::from(height));
+            }
+            let constructed = HeightIndex::new(values).expect("valid heights");
+            assert!(constructed.tree.iter().map(|v| v.to_bits()).eq(
+                sequential.tree.iter().map(|v| v.to_bits())
+            ));
+            assert_eq!(constructed.values, sequential.values);
+        }
+    }
+
+    #[test]
+    fn construction_rejects_invalid_heights() {
+        for height in [-1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(
+                HeightIndex::new([1.0, height]),
+                Err(HeightIndexError::InvalidHeight(height.to_bits()))
+            );
+        }
     }
 }
 
