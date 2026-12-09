@@ -414,6 +414,7 @@ pub struct ViewportLayout {
     config: ViewportConfig,
     backend: LayoutBackend,
     entries: Vec<ViewportEntry>,
+    measured_count: usize,
     heights: HeightIndex,
     revision: Option<Revision>,
     // Only set after verifying every entry against this immutable projection.
@@ -444,17 +445,26 @@ impl ViewportLayout {
         if self.revision != other.revision
             || self.config != other.config
             || self.backend != other.backend
+            || self.measured_count == self.entries.len()
+            || other.measured_count == 0
         {
             return Ok(());
         }
-        for (index, entry) in other.entries.iter().enumerate() {
-            if entry.measured
-                && self
-                    .entries
-                    .get(index)
-                    .is_some_and(|own| own.key == entry.key && !own.measured)
+        let mut remaining = other.measured_count;
+        for (index, entry) in other.entries.iter().take(self.entries.len()).enumerate() {
+            if !entry.measured {
+                continue;
+            }
+            remaining -= 1;
+            if self
+                .entries
+                .get(index)
+                .is_some_and(|own| own.key == entry.key && !own.measured)
             {
                 self.set_block_height(index, entry.height)?;
+            }
+            if remaining == 0 || self.measured_count == self.entries.len() {
+                break;
             }
         }
         Ok(())
@@ -468,6 +478,7 @@ impl ViewportLayout {
             for entry in &mut self.entries {
                 entry.measured = false;
             }
+            self.measured_count = 0;
             self.geometry_generation = self.geometry_generation.wrapping_add(1);
         }
         self.config = config;
@@ -476,12 +487,18 @@ impl ViewportLayout {
 
     pub(crate) fn invalidate_block_measurement(&mut self, index: usize) {
         if let Some(entry) = self.entries.get_mut(index) {
+            if entry.measured {
+                self.measured_count -= 1;
+            }
             entry.measured = false;
             self.geometry_generation = self.geometry_generation.wrapping_add(1);
         }
     }
 
     pub(crate) fn unmeasured_sources(&self, limit: usize) -> Vec<yu_core::ByteOffset> {
+        if self.measured_count == self.entries.len() {
+            return Vec::new();
+        }
         self.entries
             .iter()
             .filter(|entry| !entry.measured)
@@ -500,6 +517,7 @@ impl ViewportLayout {
             config,
             backend: LayoutBackend::Metrics,
             entries: Vec::new(),
+            measured_count: 0,
             heights: HeightIndex::default(),
             revision: None,
             projected_structure: None,
@@ -542,6 +560,7 @@ impl ViewportLayout {
             entry.height = self.config.estimated_block_height();
             entry.measured = false;
         }
+        self.measured_count = 0;
         self.rebuild_index()
     }
 
@@ -559,7 +578,7 @@ impl ViewportLayout {
     pub fn stats(&self) -> ViewportStats {
         ViewportStats {
             entries: self.entries.len(),
-            measured: self.entries.iter().filter(|entry| entry.measured).count(),
+            measured: self.measured_count,
             remapped: self.remapped,
             invalidated: self.invalidated,
         }
@@ -636,6 +655,7 @@ impl ViewportLayout {
     ) -> Result<(), ViewportError> {
         let mut old_index = 0_usize;
         let mut reused = 0_usize;
+        let mut measured = 0_usize;
         let mut entries = Vec::with_capacity(markdown.blocks().len());
         for block in markdown.blocks() {
             let key = ViewportKey {
@@ -661,6 +681,7 @@ impl ViewportLayout {
             }
             if let Some(entry) = matched {
                 reused = reused.saturating_add(1);
+                measured += usize::from(entry.measured);
                 entries.push(entry);
             } else {
                 entries.push(ViewportEntry {
@@ -670,7 +691,7 @@ impl ViewportLayout {
                 });
             }
         }
-        self.finish_sync(markdown, old_entry_count, reused, entries)
+        self.finish_sync(markdown, old_entry_count, reused, measured, entries)
     }
 
     fn sync_hashed(
@@ -685,6 +706,7 @@ impl ViewportLayout {
             old_by_key.entry(entry.key).or_default().push(entry);
         }
         let mut reused = 0_usize;
+        let mut measured = 0_usize;
         let mut entries = Vec::with_capacity(markdown.blocks().len());
         for block in markdown.blocks() {
             let key = ViewportKey {
@@ -696,6 +718,7 @@ impl ViewportLayout {
                 && let Some(entry) = candidates.pop()
             {
                 reused = reused.saturating_add(1);
+                measured += usize::from(entry.measured);
                 entries.push(entry);
             } else {
                 entries.push(ViewportEntry {
@@ -705,7 +728,7 @@ impl ViewportLayout {
                 });
             }
         }
-        self.finish_sync(markdown, old_entry_count, reused, entries)
+        self.finish_sync(markdown, old_entry_count, reused, measured, entries)
     }
 
     fn finish_sync(
@@ -713,12 +736,14 @@ impl ViewportLayout {
         markdown: &MarkdownDocument,
         old_entry_count: usize,
         reused: usize,
+        measured: usize,
         entries: Vec<ViewportEntry>,
     ) -> Result<(), ViewportError> {
         self.invalidated = self
             .invalidated
             .saturating_add(old_entry_count.saturating_sub(reused) as u64);
         self.entries = entries;
+        self.measured_count = measured;
         self.revision = Some(markdown.revision());
         self.rebuild_index()?;
         self.projected_structure = markdown.projected_structure_identity();
@@ -755,6 +780,7 @@ impl ViewportLayout {
         }
 
         let mut mapped = Vec::with_capacity(self.entries.len());
+        let mut measured = 0_usize;
         for entry in &self.entries {
             if changes
                 .changes()
@@ -774,10 +800,12 @@ impl ViewportLayout {
                 height: entry.height,
                 measured: entry.measured,
             });
+            measured += usize::from(entry.measured);
             self.remapped = self.remapped.saturating_add(1);
         }
         self.projected_structure = None;
         self.entries = mapped;
+        self.measured_count = measured;
         self.revision = Some(changes.after());
         if !had_state {
             self.heights = HeightIndex::default();
@@ -791,6 +819,7 @@ impl ViewportLayout {
         self.geometry_generation = self.geometry_generation.wrapping_add(1);
         self.invalidated = self.invalidated.saturating_add(self.entries.len() as u64);
         self.entries.clear();
+        self.measured_count = 0;
         self.heights = HeightIndex::default();
         self.revision = None;
         self.projected_structure = None;
@@ -838,6 +867,9 @@ impl ViewportLayout {
         };
         let changed = entry.height != height || !entry.measured;
         self.heights.set(index, height)?;
+        if !entry.measured {
+            self.measured_count += 1;
+        }
         entry.height = height;
         entry.measured = true;
         if changed {
@@ -1002,6 +1034,10 @@ mod tests {
 
     fn assert_keys_match(viewport: &ViewportLayout, markdown: &MarkdownDocument) {
         assert_eq!(viewport.entries.len(), markdown.blocks().len());
+        assert_eq!(
+            viewport.stats().measured(),
+            viewport.entries.iter().filter(|entry| entry.measured).count()
+        );
         for (entry, block) in viewport.entries.iter().zip(markdown.blocks()) {
             assert_eq!(entry.key.range, block.range());
             assert_eq!(entry.key.kind, block.kind());
@@ -1150,5 +1186,47 @@ mod tests {
         assert_eq!(cold.geometry_generation(), 0);
         cold.sync(next).expect("first materialization");
         assert_keys_match(&cold, next);
+    }
+
+    #[test]
+    fn measurement_count_and_merge_follow_existing_entry_flags() {
+        let document = parse("one\n\ntwo\n\nthree\n");
+        let mut owner = ViewportLayout::default();
+        owner.sync(&document).expect("initial");
+        let mut worker = owner.clone();
+        let last = owner.entries.len() - 1;
+        assert!(last > 0);
+        owner.set_block_height(0, 12.0).expect("owner");
+        owner.set_block_height(0, 13.0).expect("remeasure");
+        worker.set_block_height(0, 80.0).expect("worker overlap");
+        worker.set_block_height(last, 21.0).expect("worker suffix");
+        assert_eq!(owner.stats().measured(), 1);
+        owner.merge_missing(&worker).expect("merge");
+        assert_eq!(owner.stats().measured(), 2);
+        assert_eq!(owner.heights.height(0), Some(13.0));
+        assert_eq!(owner.heights.height(last), Some(21.0));
+        assert_keys_match(&owner, &document);
+        owner.invalidate_block_measurement(0);
+        owner.invalidate_block_measurement(0);
+        assert_eq!(owner.stats().measured(), 1);
+        assert!(owner.set_block_height(0, f32::NAN).is_err());
+        assert_eq!(owner.stats().measured(), 1);
+        for index in 0..owner.entries.len() {
+            owner.set_block_height(index, 1.0).expect("complete");
+        }
+        assert!(owner.unmeasured_sources(10).is_empty());
+        let generation = owner.geometry_generation();
+        owner.merge_missing(&worker).expect("complete merge");
+        assert_eq!(owner.geometry_generation(), generation);
+        assert_keys_match(&owner, &document);
+        owner.reconfigure(ViewportConfig::new(LayoutConfig::new(90.0, 12.0), 1.0, 0.0))
+            .expect("resize");
+        assert_eq!(owner.stats().measured(), 0);
+        owner.set_block_height(0, 10.0).expect("measure after resize");
+        owner.set_backend(LayoutBackend::Shaped).expect("backend");
+        assert_eq!(owner.stats().measured(), 0);
+        assert_keys_match(&owner, &document);
+        owner.clear();
+        assert_eq!(owner.stats().measured(), 0);
     }
 }
