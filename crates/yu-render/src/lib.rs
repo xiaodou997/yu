@@ -30,13 +30,14 @@ pub use backend::{
     cull_draw_commands, embedded_image_kind, requires_full_clear, scroll_exposed_damage,
 };
 
-/// A page upload containing owned alpha pixels ready for a backend texture.
+/// A self-contained page upload sharing immutable RGBA bytes with its atlas
+/// snapshot. Later atlas writes cannot change this payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AtlasPageUpload {
     page: u32,
     width: u32,
     height: u32,
-    pixels: Arc<[u8]>,
+    pixels: Arc<Vec<u8>>,
     fingerprint: u64,
 }
 
@@ -109,7 +110,7 @@ impl AtlasPageUpload {
 
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
-        &self.pixels
+        self.pixels.as_slice()
     }
 
     #[must_use]
@@ -412,7 +413,6 @@ impl RenderPlanBuilder {
                     {
                         let width = atlas.config().page_width();
                         let height = atlas.config().page_height();
-                        let pixels = atlas.page_pixels(page).map_err(RenderError::Atlas)?;
                         #[cfg(test)]
                         {
                             self.last_checked_pages += 1;
@@ -427,7 +427,7 @@ impl RenderPlanBuilder {
                                 page,
                                 width,
                                 height,
-                                pixels: Arc::from(pixels.to_vec().into_boxed_slice()),
+                                pixels: atlas.shared_page_pixels(page).map_err(RenderError::Atlas)?,
                                 fingerprint: fingerprint.hash,
                             });
                             next_pages.insert(page, fingerprint);
@@ -838,25 +838,29 @@ mod tests {
         let first = make_glyph(&mut atlas, 1, 2, 3);
         let mut plans = RenderPlanBuilder::new();
         let first_scene = scene_with_glyph(Revision::new(1), first);
-        assert_eq!(
-            plans
-                .build(&first_scene, &atlas)
-                .expect("plan")
-                .uploads()
-                .len(),
-            1
-        );
+        let first_plan = plans.build(&first_scene, &atlas).expect("plan");
+        assert_eq!(first_plan.uploads().len(), 1);
+        let upload = &first_plan.uploads()[0];
+        assert!(std::ptr::eq(
+            upload.pixels().as_ptr(),
+            atlas.page_pixels(0).expect("page").as_ptr()
+        ));
+        let before = upload.pixels().to_vec();
+        plans.reset();
+        let repeated = plans.build(&first_scene, &atlas).expect("self-contained plan");
+        assert_eq!(repeated.uploads().len(), 1);
+        assert!(Arc::ptr_eq(&upload.pixels, &repeated.uploads()[0].pixels));
 
         let second = make_glyph(&mut atlas, 2, 2, 3);
         let second_scene = scene_with_glyph(Revision::new(2), second);
-        assert_eq!(
-            plans
-                .build(&second_scene, &atlas)
-                .expect("plan")
-                .uploads()
-                .len(),
-            1
-        );
+        let second_plan = plans.build(&second_scene, &atlas).expect("plan");
+        assert_eq!(second_plan.uploads().len(), 1);
+        let updated = &second_plan.uploads()[0];
+        assert!(!Arc::ptr_eq(&upload.pixels, &updated.pixels));
+        assert_eq!(upload.pixels(), before.as_slice());
+        assert_ne!(upload.pixels(), updated.pixels());
+        assert_ne!(upload.fingerprint(), updated.fingerprint());
+        assert_eq!(updated.pixels(), atlas.page_pixels(0).expect("updated page"));
 
         let empty_key = GlyphRasterKey::new(FontFaceId::from_raw(2), GlyphId::from_raw(3), 14.0)
             .expect("empty key");

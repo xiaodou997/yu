@@ -750,6 +750,15 @@ impl GlyphAtlas {
             .ok_or(AtlasError::PageIndexOutOfBounds)
     }
 
+    /// Own the current page bytes without copying them. Later glyph writes
+    /// use copy-on-write, so a published page keeps its original contents.
+    pub fn shared_page_pixels(&self, page: u32) -> Result<Arc<Vec<u8>>, AtlasError> {
+        self.pages
+            .get(usize::try_from(page).map_err(|_| AtlasError::PageIndexOutOfBounds)?)
+            .map(|page| Arc::clone(&page.pixels))
+            .ok_or(AtlasError::PageIndexOutOfBounds)
+    }
+
     /// Stable content identity shared by unchanged atlas snapshots. Only a
     /// pixel mutation invalidates it; frame publication must not scan several
     /// megabytes of unchanged glyph pixels on every input/scroll.
