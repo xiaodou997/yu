@@ -538,11 +538,16 @@ fn has_separating_blank_line(tree: &Tree, start: u32, source: &TextSnapshot) -> 
             continue;
         }
         let begin = (start + offset) as usize;
-        if let Some(end) = previous_end {
-            let gap = source.as_str().get(end..begin).unwrap_or("");
-            if gap.bytes().filter(|byte| *byte == b'\n').count() > 1 {
-                return true;
-            }
+        // LF prefix counts avoid reading the gap or flattening the source.
+        // Invalid endpoints and reversed ranges still count as an empty gap.
+        if let Some(end) = previous_end
+            && let (Ok(from), Ok(to)) = (
+                source.line_index(ByteOffset::new(end as u64)),
+                source.line_index(ByteOffset::new(begin as u64)),
+            )
+            && to.get().saturating_sub(from.get()) > 1
+        {
+            return true;
         }
         if child.kind() == NodeKind::ListItem
             && has_separating_blank_line(child, start + offset, source)
