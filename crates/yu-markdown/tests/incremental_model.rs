@@ -80,6 +80,69 @@ fn assert_documents_equal(incremental: &MarkdownDocument, full: &MarkdownDocumen
     );
 }
 
+#[test]
+fn reference_splices_preserve_ranges_hashes_and_first_match() {
+    let source = "[Straße]: /first\r\n\r\nbefore\n\nbody🙂\n\nafter\n\n[STRASSE]: /second\n\n[extra]: <https://example.com>\n\n[Strasse]\n";
+    for (case, (needle, replacement)) in [
+        ("body🙂", "longer body羽"),
+        ("body🙂", "x"),
+        ("/second", "/changed"),
+        ("[Straße]: /first\r\n\r\n", ""),
+        ("body🙂\n\n", "[new]: /new\n\n"),
+        ("body🙂\n\n", "```\nbody🙂\n\n"),
+        ("[extra]: <https://example.com>", "[extra]: <>"),
+        ("[STRASSE]", "[different]"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut buffer = TextBuffer::new(source);
+        let previous = parse(&buffer.snapshot());
+        let start = source.find(needle).expect("fixture");
+        let range = TextRange::new(
+            ByteOffset::new(start as u64),
+            ByteOffset::new((start + needle.len()) as u64),
+        )
+        .expect("range");
+        let applied = buffer
+            .apply(&Transaction::new(
+                buffer.revision(),
+                [Edit::new(range, replacement)],
+            ))
+            .expect("edit");
+        let snapshot = applied.result_snapshot();
+        let incremental =
+            parse_incremental(&previous, snapshot, applied.change_set()).expect("incremental");
+        let full = parse(snapshot);
+        assert_documents_equal(incremental.document(), &full, case);
+        let actual = incremental.document().reference_definitions();
+        let expected = full.reference_definitions();
+        assert_eq!(actual.revision(), snapshot.revision());
+        assert_eq!(actual, expected);
+        for definition in expected.definitions() {
+            assert_eq!(
+                actual.lookup(snapshot, definition.label()),
+                expected.lookup(snapshot, definition.label()),
+                "lookup diverged in case {case}"
+            );
+        }
+        if case < 2 {
+            assert!(incremental.reused_prefix_blocks() > 0);
+            assert!(incremental.reused_suffix_blocks() > 0);
+            assert_eq!(actual.fingerprint(), previous.reference_definitions().fingerprint());
+        }
+        if case == 3 {
+            let duplicate = actual.definitions().first().expect("remaining definition");
+            let resolved = actual.lookup(snapshot, duplicate.label()).expect("lookup");
+            let destination = resolved.destination();
+            assert_eq!(
+                &snapshot.as_str()[destination.start().get() as usize..destination.end().get() as usize],
+                "/second"
+            );
+        }
+    }
+}
+
 fn char_boundaries(text: &str) -> Vec<usize> {
     text.char_indices()
         .map(|(index, _)| index)

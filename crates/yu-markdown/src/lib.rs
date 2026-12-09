@@ -724,7 +724,7 @@ fn parse_incremental_semantic(
             toc: previous.toc.clone(),
             html: previous.html.clone(),
             semantic_html: previous.semantic_html.clone(),
-            references: ReferenceDefinitionIndex::from_blocks(snapshot, &previous.blocks),
+            references: previous.references.rebind_unchanged(snapshot),
             // 一个字节都没改，树整棵搬过来，一次都不重扫。
             tree: previous.tree.clone(),
             presentation: previous.presentation.clone(),
@@ -826,6 +826,18 @@ fn parse_incremental_semantic(
         middle.push(new_record);
     }
 
+    let suffix_start = previous
+        .blocks
+        .get(reused_suffix_start)
+        .map_or(previous.source_len, |block| block.range().start());
+    let references = ReferenceDefinitionIndex::from_splice(
+        snapshot,
+        &previous.references,
+        old_start,
+        &middle,
+        suffix_start,
+        suffix_delta,
+    );
     let blocks = BlockSequence::assemble(
         (&previous.blocks, 0..reparse_index),
         middle,
@@ -843,7 +855,7 @@ fn parse_incremental_semantic(
         toc: std::sync::OnceLock::new(),
         html: std::sync::OnceLock::new(),
         semantic_html: std::sync::OnceLock::new(),
-        references: ReferenceDefinitionIndex::from_blocks(snapshot, &blocks),
+        references,
         presentation: std::sync::Arc::new(PresentationTree::from_syntax(tree.as_ref(), snapshot)),
         blocks,
         source_blocks: None,

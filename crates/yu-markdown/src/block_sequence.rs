@@ -803,7 +803,7 @@ fn push_segment(segments: &mut Vec<BlockSegment>, segment: BlockSegment) {
     segments.push(segment);
 }
 
-fn shift_range(range: TextRange, delta: i128) -> TextRange {
+pub(crate) fn shift_range(range: TextRange, delta: i128) -> TextRange {
     let start = shift_offset(range.start(), delta);
     let end = shift_offset(range.end(), delta);
     TextRange::new(start, end).expect("shifting a valid range must preserve ordering")

@@ -1,7 +1,7 @@
 use yu_core::{ByteOffset, Revision, TextRange};
 use yu_text::{ChunkCursor, TextSnapshot};
 
-use crate::block_sequence::{BlockKind, BlockSequence};
+use crate::block_sequence::{Block, BlockKind, BlockRecord, BlockSequence, shift_range};
 
 /// One source-backed link definition such as `[project]: /docs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,11 +54,57 @@ impl ReferenceDefinitionIndex {
     pub(crate) fn from_blocks(source: &TextSnapshot, blocks: &BlockSequence) -> Self {
         let definitions = blocks
             .iter()
-            .filter_map(|record| {
-                (record.kind() == BlockKind::ReferenceDefinition).then_some(record.range())
-            })
-            .filter_map(|range| parse_definition(source, range))
+            .filter_map(|block| parse_block_definition(source, block))
             .collect::<Vec<_>>();
+        Self::from_definitions(source, definitions)
+    }
+
+    /// Reuse exactly the prefix/suffix accepted by the canonical block splice.
+    /// Definition parsing depends only on bytes within its own block, so the
+    /// unchanged suffix needs range relocation, not rescanning or case folding.
+    pub(crate) fn from_splice(
+        source: &TextSnapshot,
+        previous: &Self,
+        prefix_end: ByteOffset,
+        middle: &[BlockRecord],
+        suffix_start: ByteOffset,
+        suffix_delta: i128,
+    ) -> Self {
+        let prefix = previous
+            .definitions
+            .partition_point(|definition| definition.source.end() <= prefix_end);
+        let suffix = previous
+            .definitions
+            .partition_point(|definition| definition.source.start() < suffix_start);
+        let mut definitions =
+            Vec::with_capacity(prefix + previous.definitions.len() - suffix);
+        definitions.extend_from_slice(&previous.definitions[..prefix]);
+        definitions.extend(
+            middle
+                .iter()
+                .filter_map(|record| parse_block_definition(source, record.block)),
+        );
+        definitions.extend(previous.definitions[suffix..].iter().map(|definition| {
+            ReferenceDefinition {
+                source: shift_range(definition.source, suffix_delta),
+                label: shift_range(definition.label, suffix_delta),
+                destination: shift_range(definition.destination, suffix_delta),
+                ..*definition
+            }
+        }));
+        Self::from_definitions(source, definitions)
+    }
+
+    /// An empty transaction changes the revision, not any definition bytes.
+    pub(crate) fn rebind_unchanged(&self, source: &TextSnapshot) -> Self {
+        Self {
+            source: source.clone(),
+            definitions: self.definitions.clone(),
+            fingerprint: self.fingerprint,
+        }
+    }
+
+    fn from_definitions(source: &TextSnapshot, definitions: Vec<ReferenceDefinition>) -> Self {
         let fingerprint = fingerprint(&definitions);
         Self {
             source: source.clone(),
@@ -102,6 +148,12 @@ impl ReferenceDefinitionIndex {
 /// Reports whether a root-level line is a link definition candidate.
 pub(crate) fn is_reference_definition_line(source: &TextSnapshot, range: TextRange) -> bool {
     scan_definition(source, range).is_some()
+}
+
+fn parse_block_definition(source: &TextSnapshot, block: Block) -> Option<ReferenceDefinition> {
+    (block.kind() == BlockKind::ReferenceDefinition)
+        .then(|| parse_definition(source, block.range()))
+        .flatten()
 }
 
 fn parse_definition(source: &TextSnapshot, range: TextRange) -> Option<ReferenceDefinition> {
