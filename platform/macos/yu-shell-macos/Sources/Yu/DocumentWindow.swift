@@ -3490,7 +3490,7 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         statusLabel.toolTip = persistence.notice ?? status
         view.window?.isDocumentEdited = state.dirty
         statusLabel.setAccessibilityValue(status)
-        let characterCount = (bridge.source as NSString).length
+        let characterCount = bridge.sourceUTF16Length
         let count = L10n.format(characterCount == 1 ? "%d character" : "%d characters", characterCount)
         if abs(readingZoom - 1) <= 0.001 {
             statusDetailLabel.stringValue = count

@@ -843,6 +843,7 @@ final class StorageBridge {
     private var handle: OpaquePointer
     private var openedPath: String
     private var cachedSource: String
+    private var cachedSourceRevision: UInt64? = nil
     private var accessibilityNodeCapacity = 1
     private var cachedState: NativeStorageState
     private(set) var presentationStorageError: Error?
@@ -1006,17 +1007,55 @@ final class StorageBridge {
     }
 
     var source: String {
-        if let current = copyBytesIfAvailable({ output, capacity, written in
-            yu_storage_session_copy_source(
-                handle,
-                output,
-                capacity,
-                written
-            )
-        }) {
+        let before = sourceRevisionIfAvailable
+        if let current = copySourceIfAvailable {
             cachedSource = current
+            cachedSourceRevision = before == sourceRevisionIfAvailable ? before : nil
         }
         return cachedSource
+    }
+
+    private var sourceRevisionIfAvailable: UInt64? {
+        var value: UInt64 = 0
+        guard yu_storage_session_revision(handle, &value) == StorageStatus.ok else { return nil }
+        return value
+    }
+
+    /// Keep the fallback and the input host on the same canonical source after
+    /// a command. Session access remains synchronous on the owner thread.
+    func sourceAfterCommand(_ result: NativeCommandResult, previousRevision: UInt64) -> String {
+        guard sourceRevisionIfAvailable == result.revision else { return source }
+        if cachedSourceRevision == result.revision { return cachedSource }
+
+        // A range delta is usable only from a known, immediately preceding
+        // revision. Grouped history, missing bases and full syncs read Rust.
+        guard result.sourceSync == 1,
+              cachedSourceRevision == previousRevision,
+              previousRevision < UInt64.max, result.revision == previousRevision + 1,
+              let oldRange = result.oldSourceRange, let newRange = result.newSourceRange,
+              oldRange.location >= 0, oldRange.length >= 0,
+              newRange.location >= 0, newRange.length >= 0,
+              newRange.location <= Int.max - newRange.length else { return source }
+        let mutable = NSMutableString(string: cachedSource)
+        guard oldRange.location <= mutable.length,
+              oldRange.length <= mutable.length - oldRange.location,
+              let inserted = copySourceRangeIfAvailable(newRange, revision: result.revision),
+              inserted.utf16.count == newRange.length,
+              sourceRevisionIfAvailable == result.revision else { return source }
+        mutable.replaceCharacters(in: oldRange, with: inserted)
+        cachedSource = mutable as String
+        cachedSourceRevision = result.revision
+        return cachedSource
+    }
+
+    /// Count canonical UTF-16 units without copying source already synchronized
+    /// above. Unknown/stale caches retain the existing full-read fallback.
+    var sourceUTF16Length: Int {
+        if let snapshot = accessibilitySnapshotIfAvailable,
+           cachedSourceRevision == snapshot.revision {
+            return snapshot.numberOfCharacters
+        }
+        return (source as NSString).length
     }
 
     var copySourceIfAvailable: String? {
@@ -2446,6 +2485,9 @@ final class StorageBridge {
     }
 
     func reload() throws {
+        // Reload can reset Revision even if a later presentation restore fails.
+        // Keep fallback bytes, but never reuse their old revision as a new base.
+        cachedSourceRevision = nil
         var revision: UInt64 = 0
         let status = yu_storage_session_reload(
             handle,

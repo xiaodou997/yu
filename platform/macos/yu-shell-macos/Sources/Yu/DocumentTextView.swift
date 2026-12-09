@@ -2326,27 +2326,8 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         if result.changed, selectedImageSource != nil {
             dismissImageInteraction()
         }
-        switch result.sourceSync {
-        case 0:
-            break
-        case 1:
-            guard let oldRange = result.oldSourceRange, let newRange = result.newSourceRange else {
-                canonicalSource = bridge.source
-                break
-            }
-            let inserted = bridge.copySourceRange(newRange, revision: result.revision)
-            let mutable = NSMutableString(string: canonicalSource)
-            if oldRange.location >= 0, NSMaxRange(oldRange) <= mutable.length {
-                mutable.replaceCharacters(in: oldRange, with: inserted)
-                canonicalSource = mutable as String
-            } else {
-                canonicalSource = bridge.source
-            }
-        default:
-            canonicalSource = bridge.source
-        }
+        canonicalSource = bridge.sourceAfterCommand(result, previousRevision: canonicalRevision)
         canonicalRevision = result.revision
-        _ = result.changed
     }
 
     private func synchronizeProjection() {
