@@ -567,8 +567,19 @@ impl ViewportLayout {
 
     /// Synchronizes block keys while retaining measurements for unchanged keys.
     pub fn sync(&mut self, markdown: &MarkdownDocument) -> Result<(), ViewportError> {
+        self.sync_entries(markdown, false)
+    }
+
+    // After mapping, entries have changed but the height index has not yet
+    // been rebuilt. Reconcile the keys before paying for the final index.
+    fn sync_entries(
+        &mut self,
+        markdown: &MarkdownDocument,
+        mapped: bool,
+    ) -> Result<(), ViewportError> {
         let identity = markdown.projected_structure_identity();
-        if self.revision == Some(markdown.revision())
+        if !mapped
+            && self.revision == Some(markdown.revision())
             && self
                 .projected_structure
                 .as_ref()
@@ -593,8 +604,17 @@ impl ViewportLayout {
                             == markdown.presentation().context_key(block.range())
                 })
         {
+            if mapped {
+                self.rebuild_index()?;
+            }
             self.projected_structure = markdown.projected_structure_identity();
             return Ok(());
+        }
+        if mapped {
+            // Preserve the previous mapping generation bump even though the
+            // intermediate index is never observed. finish_sync rebuilds the
+            // final index and performs the normal reconciliation bump.
+            self.geometry_generation = self.geometry_generation.wrapping_add(1);
         }
         let old_entries = std::mem::take(&mut self.entries);
         let old_entry_count = old_entries.len();
@@ -763,8 +783,7 @@ impl ViewportLayout {
             self.heights = HeightIndex::default();
             return Ok(());
         }
-        self.rebuild_index()?;
-        self.sync(markdown)
+        self.sync_entries(markdown, true)
     }
 
     /// Clears all block estimates and measured heights.
@@ -1066,6 +1085,9 @@ mod tests {
         let first = yu_markdown::parse(&buffer.snapshot());
         let mut viewport = ViewportLayout::default();
         viewport.sync(&first).expect("initial");
+        let last = viewport.entries.len() - 1;
+        viewport.set_block_height(last, 42.0).expect("measure suffix");
+        let generation = viewport.geometry_generation();
         let previous = viewport.projected_structure.clone().expect("identity");
         let applied = buffer
             .apply(&Transaction::new(
@@ -1082,5 +1104,51 @@ mod tests {
             .expect("remap");
         assert_keys_match(&viewport, next);
         assert!(!previous.ptr_eq(viewport.projected_structure.as_ref().expect("new identity")));
+        assert_eq!(viewport.geometry_generation(), generation.wrapping_add(2));
+        let suffix = viewport.entries.last().expect("suffix");
+        assert!(suffix.measured);
+        assert_eq!(suffix.height, 42.0);
+        assert_eq!(
+            viewport.heights,
+            HeightIndex::new(viewport.entries.iter().map(|entry| entry.height)).expect("final index")
+        );
+    }
+
+    #[test]
+    fn mapped_matching_keys_rebuild_index_and_keep_cold_viewports_lazy() {
+        let mut buffer = TextBuffer::new("one\n\ntwo\n");
+        let first = yu_markdown::parse(&buffer.snapshot());
+        let mut viewport = ViewportLayout::default();
+        viewport.sync(&first).expect("initial");
+        viewport.set_block_height(0, 0.0).expect("zero height");
+        let generation = viewport.geometry_generation();
+        let entries = viewport.entries.clone();
+        let applied = buffer
+            .apply(&Transaction::new(first.revision(), std::iter::empty::<Edit>()))
+            .expect("empty transaction");
+        let incremental =
+            yu_markdown::parse_incremental(&first, applied.result_snapshot(), applied.change_set())
+                .expect("parse");
+        let next = incremental.document();
+        viewport
+            .map_through(applied.change_set(), applied.result_snapshot(), next)
+            .expect("remap");
+        assert_keys_match(&viewport, next);
+        assert_eq!(viewport.entries, entries);
+        assert_eq!(viewport.geometry_generation(), generation.wrapping_add(1));
+        assert_eq!(
+            viewport.heights,
+            HeightIndex::new(entries.iter().map(|entry| entry.height)).expect("mapped index")
+        );
+
+        let mut cold = ViewportLayout::default();
+        cold.map_through(applied.change_set(), applied.result_snapshot(), next)
+            .expect("cold remap");
+        assert!(cold.entries.is_empty());
+        assert!(cold.heights.is_empty());
+        assert!(cold.projected_structure.is_none());
+        assert_eq!(cold.geometry_generation(), 0);
+        cold.sync(next).expect("first materialization");
+        assert_keys_match(&cold, next);
     }
 }
