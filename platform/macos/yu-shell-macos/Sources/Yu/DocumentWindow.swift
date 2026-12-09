@@ -88,7 +88,6 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
     private let findAccessory = NSSplitViewItemAccessoryViewController()
     private var sidebarHidden = false
     var onOpenDocument: ((URL) -> Void)?
-    private var initialState: NativeStorageState
     private var fileWatcher: NativeFileWatcher?
     private var externalCheckWorkItem: DispatchWorkItem?
     private var promptedExternalDisk: DiskState?
@@ -115,11 +114,9 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         self.bridge = bridge
         self.persistence = NativeDocumentPersistence(bridge: bridge, recovered: recovered)
         self.surfaceCoordinator = MacosSurfaceHostCoordinator(bridge: bridge)
-        self.initialState = bridge.state
         super.init(nibName: nil, bundle: nil)
         persistence.onChange = { [weak self] in
             guard let self, self.isViewLoaded else { return }
-            self.initialState = self.bridge.state
             self.updateStatus()
         }
         surfaceCoordinator.onSurfaceStateChange = { [weak self] in
@@ -279,7 +276,6 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         textView.onDocumentChange = { [weak self] in
             guard let self else { return }
             self.view.window?.invalidateRestorableState()
-            self.initialState = self.bridge.state
             self.persistence.documentChanged()
             self.surfaceCoordinator.resetTableResizeAfterDocumentChange()
             self.textView.refreshTableResizeAccessibility()
@@ -1154,12 +1150,12 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         textView.refreshFromRust()
         surfaceCoordinator.resetTableResizeAfterDocumentChange()
         textView.refreshTableResizeAccessibility()
-        initialState = bridge.state
         refreshOutline(force: true)
-        if initialState.disk == .unchanged {
+        let state = bridge.state
+        if state.disk == .unchanged {
             promptedExternalDisk = nil
         }
-        updateStatus()
+        updateStatus(using: state)
         syncSourceGlyphVisibility()
         textView.refreshTableResizeAccessibility()
         scheduleVisualSubmit()
@@ -3450,8 +3446,7 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
     private func checkExternalState() {
         guard !persistence.suspended, !persistence.isUntitled else { return }
         let state = bridge.state
-        initialState = state
-        updateStatus()
+        updateStatus(using: state)
         guard state.disk != .unchanged else {
             promptedExternalDisk = nil
             return
@@ -3484,8 +3479,10 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         }
     }
 
-    private func updateStatus() {
-        let state = bridge.state
+    // Reuse an immediate observation for status and external-change decisions;
+    // never pass a state captured before a file operation or modal callback.
+    private func updateStatus(using observedState: NativeStorageState? = nil) {
+        let state = observedState ?? bridge.state
         let dirty = state.dirty ? L10n.tr("● Unsaved") : L10n.tr("Saved")
         let bom = state.bom ? "UTF-8 BOM" : "UTF-8"
         let status = "\(dirty) · Rev \(state.revision) · \(state.disk.label) · \(bom)"
