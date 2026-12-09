@@ -1474,7 +1474,7 @@ fn macos_new_frame_worker(initial_serial: u64) -> Option<MacosFrameBuildWorker> 
                 .is_some_and(|document| snapshot.can_reuse_layout_context(document));
             let mut owned_document = if reused {
                 let mut retained = document.take().ok_or(YU_STORAGE_RENDER_HOST_UNAVAILABLE)?;
-                snapshot.merge_into_layout_context(&mut retained);
+                snapshot.merge_owned_into_layout_context(&mut retained);
                 retained
             } else {
                 snapshot.into_layout_context()

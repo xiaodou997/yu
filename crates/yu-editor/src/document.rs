@@ -6718,6 +6718,54 @@ prefix **羽🙂** suffix
     }
 
     #[test]
+    fn consuming_render_snapshot_merge_matches_borrowed_merge() {
+        let source = "first paragraph with wrapping\n\nsecond paragraph\n\nlast paragraph\n";
+        let mut owner = EditorDocument::new(source);
+        owner
+            .set_viewport_config(ViewportConfig::new(
+                LayoutConfig::new(80.0, 16.0),
+                16.0,
+                0.0,
+            ))
+            .expect("config");
+        owner
+            .layout_snapshot_for_source(ByteOffset::ZERO, &WideShaper)
+            .expect("first");
+        let mut borrowed = owner.capture_render_snapshot().into_layout_context();
+        let mut owned = owner.capture_render_snapshot().into_layout_context();
+        let last = ByteOffset::new(source.find("last").expect("last") as u64);
+        borrowed
+            .layout_snapshot_for_source(last, &WideShaper)
+            .expect("borrowed last");
+        owned
+            .layout_snapshot_for_source(last, &WideShaper)
+            .expect("owned last");
+        let second = ByteOffset::new(source.find("second").expect("second") as u64);
+        owner
+            .layout_snapshot_for_source(second, &WideShaper)
+            .expect("owner second");
+        let snapshot = owner.capture_render_snapshot();
+        assert!(snapshot.can_reuse_layout_context(&borrowed));
+        assert!(snapshot.can_reuse_layout_context(&owned));
+        snapshot.merge_into_layout_context(&mut borrowed);
+        snapshot.merge_owned_into_layout_context(&mut owned);
+        assert_eq!(owned.viewport_stats(), borrowed.viewport_stats());
+        assert_eq!(owned.viewport_stats().measured(), 3);
+        assert_eq!(owned.viewport.height_index(), borrowed.viewport.height_index());
+        assert_eq!(
+            owned.viewport.geometry_generation(),
+            borrowed.viewport.geometry_generation()
+        );
+        assert_eq!(owned.layout_cache_stats(), borrowed.layout_cache_stats());
+
+        let foreign = EditorDocument::new(source).capture_render_snapshot();
+        assert!(!foreign.can_reuse_layout_context(&owned));
+        let before = owned.viewport_stats();
+        foreign.merge_owned_into_layout_context(&mut owned);
+        assert_eq!(owned.viewport_stats(), before);
+    }
+
+    #[test]
     fn render_layout_rejects_other_documents_edits_and_changed_visual_state() {
         let mut owner = EditorDocument::new("alpha beta");
         owner

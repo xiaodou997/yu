@@ -108,14 +108,43 @@ impl EditorRenderSnapshot {
 
     pub fn merge_into_layout_context(&self, document: &mut LayoutContext) {
         if self.can_reuse_layout_context(document) {
-            document.spelling = self.spelling.clone();
-            document.spelling_generation = self.spelling_generation;
-            document.layouts.adopt_snapshot(self.layouts.clone());
-            let mut merged = self.viewport.clone();
-            if merged.merge_missing(&document.viewport).is_ok() {
-                document.viewport = merged;
-                document.layout_snapshot = None;
-            }
+            Self::merge_layout_state(
+                document,
+                self.spelling.clone(),
+                self.spelling_generation,
+                self.layouts.clone(),
+                self.viewport.clone(),
+            );
+        }
+    }
+
+    /// Reuse a worker context when the incoming snapshot is no longer needed.
+    /// Move its already-owned caches rather than duplicating their storage.
+    pub fn merge_owned_into_layout_context(self, document: &mut LayoutContext) {
+        if self.can_reuse_layout_context(document) {
+            Self::merge_layout_state(
+                document,
+                self.spelling,
+                self.spelling_generation,
+                self.layouts,
+                self.viewport,
+            );
+        }
+    }
+
+    fn merge_layout_state(
+        document: &mut LayoutContext,
+        spelling: Option<Arc<(Revision, Vec<TextRange>)>>,
+        spelling_generation: u64,
+        layouts: LayoutCache,
+        mut viewport: ViewportLayout,
+    ) {
+        document.spelling = spelling;
+        document.spelling_generation = spelling_generation;
+        document.layouts.adopt_snapshot(layouts);
+        if viewport.merge_missing(&document.viewport).is_ok() {
+            document.viewport = viewport;
+            document.layout_snapshot = None;
         }
     }
 
