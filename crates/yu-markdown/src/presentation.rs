@@ -516,10 +516,11 @@ fn ordered_start(tree: &Tree, start: u32, source: &TextSnapshot) -> u64 {
             if mark.kind() == NodeKind::ListMark {
                 let begin = (start + item_offset + mark_offset) as usize;
                 let end = begin + mark.len_bytes().saturating_sub(1) as usize;
-                return source
-                    .as_str()
-                    .get(begin..end)
-                    .and_then(|text| text.parse().ok())
+                return TextRange::new(ByteOffset::new(begin as u64), ByteOffset::new(end as u64))
+                    .and_then(|range| crate::reference::read_range(source, range))
+                    // Reject a truncated range just as str::get did.
+                    .filter(|bytes| bytes.len() == end - begin)
+                    .and_then(|bytes| std::str::from_utf8(&bytes).ok()?.parse().ok())
                     .unwrap_or(1);
             }
         }
