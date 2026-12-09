@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::sync::Weak;
 
 use yu_core::{Affinity, ByteOffset, Document, Rect, Revision, TextAnchor, TextRange};
 use yu_layout::{HeightIndex, HeightIndexError, LayoutConfig};
 use yu_markdown::{BlockKind, MarkdownDocument};
+use yu_markdown::html::HtmlIndex;
 use yu_text::{AnchorMapError, ChangeSet, TextSnapshot};
 
 use crate::LayoutBackend;
@@ -414,6 +416,9 @@ pub struct ViewportLayout {
     entries: Vec<ViewportEntry>,
     heights: HeightIndex,
     revision: Option<Revision>,
+    // Only set after verifying every entry against this immutable projection.
+    // Weak identity prevents address reuse without retaining old document data.
+    projected_structure: Option<Weak<HtmlIndex>>,
     remapped: u64,
     invalidated: u64,
 }
@@ -497,6 +502,7 @@ impl ViewportLayout {
             entries: Vec::new(),
             heights: HeightIndex::default(),
             revision: None,
+            projected_structure: None,
             remapped: 0,
             invalidated: 0,
         })
@@ -561,6 +567,19 @@ impl ViewportLayout {
 
     /// Synchronizes block keys while retaining measurements for unchanged keys.
     pub fn sync(&mut self, markdown: &MarkdownDocument) -> Result<(), ViewportError> {
+        let identity = markdown.projected_structure_identity();
+        if self.revision == Some(markdown.revision())
+            && self
+                .projected_structure
+                .as_ref()
+                .zip(identity.as_ref())
+                .is_some_and(|(previous, current)| previous.ptr_eq(current))
+        {
+            return Ok(());
+        }
+        // Source mode, a new document or an altered projection must use the
+        // original key comparison. Never cache an incomplete synchronization.
+        self.projected_structure = None;
         if self.revision == Some(markdown.revision())
             && self.entries.len() == markdown.blocks().len()
             && self
@@ -574,6 +593,7 @@ impl ViewportLayout {
                             == markdown.presentation().context_key(block.range())
                 })
         {
+            self.projected_structure = markdown.projected_structure_identity();
             return Ok(());
         }
         let old_entries = std::mem::take(&mut self.entries);
@@ -680,7 +700,9 @@ impl ViewportLayout {
             .saturating_add(old_entry_count.saturating_sub(reused) as u64);
         self.entries = entries;
         self.revision = Some(markdown.revision());
-        self.rebuild_index()
+        self.rebuild_index()?;
+        self.projected_structure = markdown.projected_structure_identity();
+        Ok(())
     }
 
     /// Maps measured entries through a successful source edit, then validates
@@ -734,6 +756,7 @@ impl ViewportLayout {
             });
             self.remapped = self.remapped.saturating_add(1);
         }
+        self.projected_structure = None;
         self.entries = mapped;
         self.revision = Some(changes.after());
         if !had_state {
@@ -751,6 +774,7 @@ impl ViewportLayout {
         self.entries.clear();
         self.heights = HeightIndex::default();
         self.revision = None;
+        self.projected_structure = None;
     }
 
     /// Returns the current range selected by a scroll position, including
@@ -946,4 +970,117 @@ fn map_range(range: TextRange, changes: &ChangeSet) -> Result<TextRange, Viewpor
         ))?
         .offset();
     TextRange::new(start, end).ok_or(ViewportError::InvalidRange)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yu_text::{Edit, TextBuffer, Transaction};
+
+    fn parse(source: &str) -> MarkdownDocument {
+        yu_markdown::parse(&TextBuffer::new(source).snapshot())
+    }
+
+    fn assert_keys_match(viewport: &ViewportLayout, markdown: &MarkdownDocument) {
+        assert_eq!(viewport.entries.len(), markdown.blocks().len());
+        for (entry, block) in viewport.entries.iter().zip(markdown.blocks()) {
+            assert_eq!(entry.key.range, block.range());
+            assert_eq!(entry.key.kind, block.kind());
+            assert_eq!(
+                entry.key.context_key,
+                markdown.presentation().context_key(block.range())
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_projection_and_clone_preserve_measurements_without_retaining_document() {
+        let document = parse("# heading\n\nparagraph\n");
+        let mut viewport = ViewportLayout::default();
+        viewport.sync(&document).expect("sync");
+        viewport.set_block_height(0, 42.0).expect("measure");
+        let generation = viewport.geometry_generation();
+        let cloned = document.clone();
+        viewport.sync(&cloned).expect("same projection");
+        assert_eq!(viewport.geometry_generation(), generation);
+        assert_eq!(viewport.heights.height(0), Some(42.0));
+        assert_keys_match(&viewport, &cloned);
+        let identity = viewport.projected_structure.as_ref().expect("identity");
+        assert!(identity.ptr_eq(&cloned.projected_structure_identity().expect("clone")));
+        drop(cloned);
+        drop(document);
+        assert!(identity.upgrade().is_none());
+    }
+
+    #[test]
+    fn different_documents_at_same_revision_recheck_keys() {
+        let first = parse("paragraph\n");
+        let second = parse("# heading\n");
+        let mut viewport = ViewportLayout::default();
+        assert_eq!(first.revision(), second.revision());
+        viewport.sync(&first).expect("first");
+        viewport.set_block_height(0, 42.0).expect("measure");
+        viewport.sync(&second).expect("different structure");
+        assert_keys_match(&viewport, &second);
+        assert!(!viewport.entries[0].measured);
+    }
+
+    #[test]
+    fn source_mode_and_clear_do_not_reuse_projection_identity() {
+        let mut document = parse("# heading\n\nparagraph\n");
+        let mut viewport = ViewportLayout::default();
+        viewport.sync(&document).expect("presentation");
+        document.set_source_mode(true);
+        viewport.sync(&document).expect("source mode");
+        assert!(viewport.projected_structure.is_none());
+        assert_keys_match(&viewport, &document);
+        document.set_source_mode(false);
+        viewport.sync(&document).expect("presentation again");
+        assert_keys_match(&viewport, &document);
+        assert!(viewport.projected_structure.is_some());
+        viewport.clear();
+        assert!(viewport.projected_structure.is_none());
+        viewport.sync(&document).expect("after clear");
+        assert_keys_match(&viewport, &document);
+    }
+
+    #[test]
+    fn html_reveal_at_same_revision_rechecks_keys() {
+        let source = "<details><summary>Title</summary><p>Target</p></details>";
+        let mut document = parse(source);
+        let mut viewport = ViewportLayout::default();
+        viewport.sync(&document).expect("closed");
+        let previous = viewport.projected_structure.clone().expect("identity");
+        let revision = document.revision();
+        let at = ByteOffset::new(source.find("Target").expect("target") as u64);
+        assert!(document.reveal_html_range(TextRange::empty(at)));
+        assert_eq!(document.revision(), revision);
+        viewport.sync(&document).expect("revealed");
+        assert_keys_match(&viewport, &document);
+        assert!(!previous.ptr_eq(viewport.projected_structure.as_ref().expect("new identity")));
+    }
+
+    #[test]
+    fn edits_remap_keys_and_replace_projection_identity() {
+        let mut buffer = TextBuffer::new("one\n\ntwo\n");
+        let first = yu_markdown::parse(&buffer.snapshot());
+        let mut viewport = ViewportLayout::default();
+        viewport.sync(&first).expect("initial");
+        let previous = viewport.projected_structure.clone().expect("identity");
+        let applied = buffer
+            .apply(&Transaction::new(
+                first.revision(),
+                [Edit::new(TextRange::empty(ByteOffset::ZERO), "prefix ")],
+            ))
+            .expect("edit");
+        let incremental =
+            yu_markdown::parse_incremental(&first, applied.result_snapshot(), applied.change_set())
+                .expect("parse");
+        let next = incremental.document();
+        viewport
+            .map_through(applied.change_set(), applied.result_snapshot(), next)
+            .expect("remap");
+        assert_keys_match(&viewport, next);
+        assert!(!previous.ptr_eq(viewport.projected_structure.as_ref().expect("new identity")));
+    }
 }

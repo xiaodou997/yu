@@ -666,4 +666,15 @@ impl MarkdownDocument {
         self.html
             .get_or_init(|| std::sync::Arc::new(HtmlIndex::from_document(self)))
     }
+
+    /// Identity of the already materialized visible block sequence and
+    /// presentation tree. A weak handle does not retain their contents.
+    /// Source mode has separate structures and deliberately has no identity here.
+    #[must_use]
+    pub fn projected_structure_identity(&self) -> Option<std::sync::Weak<HtmlIndex>> {
+        if self.source_mode() {
+            return None;
+        }
+        self.html.get().map(std::sync::Arc::downgrade)
+    }
 }
