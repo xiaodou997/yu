@@ -2288,17 +2288,7 @@ final class StorageBridge {
     }
 
     func copySourceRange(_ range: NSRange, revision: UInt64) -> String {
-        copyBytes { output, capacity, written in
-            yu_storage_session_copy_source_range(
-                handle,
-                revision,
-                UInt64(range.location),
-                UInt64(range.location + range.length),
-                output,
-                capacity,
-                written
-            )
-        }
+        copySourceRangeIfAvailable(range, revision: revision) ?? ""
     }
 
     func copySourceRangeIfAvailable(_ range: NSRange, revision: UInt64) -> String? {
@@ -2525,19 +2515,7 @@ final class StorageBridge {
             UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>?
         ) -> Int32
     ) -> String {
-        var required = 0
-        let sizeStatus = operation(nil, 0, &required)
-        guard sizeStatus == StorageStatus.ok, required >= 0 else { return "" }
-        var bytes = Array(repeating: UInt8(0), count: required)
-        let copyStatus = bytes.withUnsafeMutableBufferPointer { buffer in
-            operation(buffer.baseAddress, buffer.count, &required)
-        }
-        guard copyStatus == StorageStatus.ok,
-              required >= 0,
-              required <= bytes.count else {
-            return ""
-        }
-        return String(decoding: bytes.prefix(required), as: UTF8.self)
+        copyBytesIfAvailable(operation) ?? ""
     }
 
     private func copyBytesThrowing(
@@ -2550,6 +2528,7 @@ final class StorageBridge {
         guard sizeStatus == StorageStatus.ok else {
             throw BridgeError.operation(sizeStatus)
         }
+        guard required >= 0 else { throw BridgeError.operation(StorageStatus.editorError) }
         var bytes = Array(repeating: UInt8(0), count: required)
         var written = required
         let copyStatus = bytes.withUnsafeMutableBufferPointer { buffer in
@@ -2566,19 +2545,7 @@ final class StorageBridge {
             UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>?
         ) -> Int32
     ) -> String? {
-        var required = 0
-        guard operation(nil, 0, &required) == StorageStatus.ok, required >= 0 else {
-            return nil
-        }
-        var bytes = Array(repeating: UInt8(0), count: required)
-        var written = required
-        let status = bytes.withUnsafeMutableBufferPointer { buffer in
-            operation(buffer.baseAddress, buffer.count, &written)
-        }
-        guard status == StorageStatus.ok, written >= 0, written <= bytes.count else {
-            return nil
-        }
-        return String(decoding: bytes.prefix(written), as: UTF8.self)
+        try? copyBytesThrowing(operation)
     }
 }
 enum BridgeError: LocalizedError {

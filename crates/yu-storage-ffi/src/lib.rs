@@ -2968,20 +2968,8 @@ fn write_snapshot_range(
     }
 }
 
-/// 投影之后的视觉文本。
-///
-/// 它现在直接由 [`VisualText`] 持有——装饰应用一遍就得到它，不必再走一遍
-/// run 列表。原来那段循环是 v1 的形状：`Projection` 只有 run，没有文本。
-fn projected_utf8(text: &VisualText) -> String {
-    text.text().to_owned()
-}
-
 fn visual_utf16_offset(projected: &str, visual: VisualOffset) -> Result<u64, i32> {
-    let offset = usize::try_from(visual.get()).map_err(|_| YU_STORAGE_INVALID_SELECTION)?;
-    let prefix = projected
-        .get(..offset)
-        .ok_or(YU_STORAGE_INVALID_SELECTION)?;
-    u64::try_from(prefix.encode_utf16().count()).map_err(|_| YU_STORAGE_INVALID_SELECTION)
+    utf16_offset_in_utf8(projected, visual.get())
 }
 
 fn projection_bias_from_affinity(affinity: CaretAffinity) -> Bias {
@@ -3289,8 +3277,7 @@ fn block_caret_from_layout(
     let caret = layout
         .caret_for_source(source, bias)
         .map_err(|_| YU_STORAGE_INVALID_SELECTION)?;
-    let projected = projected_utf8(layout.visual());
-    let visual_utf16 = visual_utf16_offset(&projected, caret.visual())?;
+    let visual_utf16 = visual_utf16_offset(layout.visual().text(), caret.visual())?;
     let round_trip = layout
         .visual()
         .visual_to_source(caret.visual(), bias)
@@ -3555,7 +3542,7 @@ fn composition_projection_metadata(
     let projection = composition_projection(session)?;
     let snapshot = session.snapshot();
     let overlay = session.composition().ok_or(YU_STORAGE_NO_OVERLAY)?;
-    let projected = projected_utf8(&projection);
+    let projected = projection.text().to_owned();
     let replacement_start_utf16 = snapshot
         .utf16_offset(overlay.replacement_range().start())
         .map_err(|_| YU_STORAGE_INVALID_SELECTION)?
@@ -5617,7 +5604,8 @@ pub unsafe extern "C" fn yu_storage_session_copy_source(
         return YU_STORAGE_NULL_POINTER;
     };
     let source = session.session.snapshot();
-    write_bytes(source.as_str().as_bytes(), output, capacity, written)
+    let range = TextRange::new(ByteOffset::ZERO, source.len_bytes()).expect("ordered source range");
+    write_snapshot_range(&source, range, output, capacity, written)
 }
 
 /// Maps one canonical source caret through the current inline projection.
@@ -5662,8 +5650,7 @@ pub unsafe extern "C" fn yu_storage_session_projection_caret(
         Ok(visual) => visual,
         Err(_) => return YU_STORAGE_INVALID_SELECTION,
     };
-    let projected = projected_utf8(&projection);
-    let visual_utf16 = match visual_utf16_offset(&projected, visual) {
+    let visual_utf16 = match visual_utf16_offset(projection.text(), visual) {
         Ok(visual) => visual,
         Err(status) => return status,
     };
@@ -5728,12 +5715,12 @@ pub unsafe extern "C" fn yu_storage_session_projection_source_selection(
         Ok(projection) => projection,
         Err(error) => return storage_status(error),
     };
-    let projected = projected_utf8(&projection);
-    let visual_start_byte = match utf16_byte_offset(&projected, visual_start_utf16) {
+    let projected = projection.text();
+    let visual_start_byte = match utf16_byte_offset(projected, visual_start_utf16) {
         Ok(offset) => offset,
         Err(status) => return status,
     };
-    let visual_end_byte = match utf16_byte_offset(&projected, visual_end_utf16) {
+    let visual_end_byte = match utf16_byte_offset(projected, visual_end_utf16) {
         Ok(offset) => offset,
         Err(status) => return status,
     };
@@ -5780,11 +5767,11 @@ pub unsafe extern "C" fn yu_storage_session_projection_source_selection(
         Err(_) => return YU_STORAGE_INVALID_SELECTION,
     };
     let round_trip_visual_start_utf16 =
-        match visual_utf16_offset(&projected, round_trip_visual_start) {
+        match visual_utf16_offset(projected, round_trip_visual_start) {
             Ok(offset) => offset,
             Err(status) => return status,
         };
-    let round_trip_visual_end_utf16 = match visual_utf16_offset(&projected, round_trip_visual_end) {
+    let round_trip_visual_end_utf16 = match visual_utf16_offset(projected, round_trip_visual_end) {
         Ok(offset) => offset,
         Err(status) => return status,
     };
@@ -5936,8 +5923,7 @@ pub unsafe extern "C" fn yu_storage_session_projection_hit_test(
             Ok(visual) => visual,
             Err(_) => return YU_STORAGE_INVALID_SELECTION,
         };
-        let projected = projected_utf8(&projection);
-        let visual_utf16 = match visual_utf16_offset(&projected, visual) {
+        let visual_utf16 = match visual_utf16_offset(projection.text(), visual) {
             Ok(offset) => offset,
             Err(status) => return status,
         };
@@ -6214,8 +6200,8 @@ pub unsafe extern "C" fn yu_storage_session_composition_shaped_caret(
             Ok(caret) => caret,
             Err(status) => return status,
         };
-        let full_projected = projected_utf8(&full_projection);
-        let visual_utf16 = match visual_utf16_offset(&full_projected, active_visual) {
+        let full_projected = full_projection.text();
+        let visual_utf16 = match visual_utf16_offset(full_projected, active_visual) {
             Ok(offset) => offset,
             Err(status) => return status,
         };
@@ -6228,12 +6214,12 @@ pub unsafe extern "C" fn yu_storage_session_composition_shaped_caret(
             Err(_) => return YU_STORAGE_INVALID_SELECTION,
         };
         let (visual_selection_start_utf16, visual_selection_end_utf16) =
-            match composition_visual_selection_utf16(&full_projection, &full_projected) {
+            match composition_visual_selection_utf16(&full_projection, full_projected) {
                 Ok(selection) => selection,
                 Err(status) => return status,
             };
         let (visual_replacement_start_utf16, visual_replacement_end_utf16) =
-            match composition_visual_replacement_utf16(&full_projection, &full_projected) {
+            match composition_visual_replacement_utf16(&full_projection, full_projected) {
                 Ok(replacement) => replacement,
                 Err(status) => return status,
             };
@@ -11679,7 +11665,7 @@ mod tests {
                 .session
                 .visual_text_for_visual_state()
                 .expect("projection");
-            assert_eq!(projected_utf8(&projection), "羽 链接 🙂\n");
+            assert_eq!(projection.text(), "羽 链接 🙂\n");
         }
 
         let mut caret = YuStorageProjectionCaret::default();
@@ -11755,7 +11741,7 @@ mod tests {
                 .session
                 .visual_text_for_visual_state()
                 .expect("projection");
-            assert_eq!(projected_utf8(&projection), source);
+            assert_eq!(projection.text(), source);
         }
 
         let end_utf16 = source.encode_utf16().count() as u64;
@@ -11778,7 +11764,7 @@ mod tests {
                 .session
                 .visual_text_for_visual_state()
                 .expect("projection");
-            assert_eq!(projected_utf8(&projection), "before strong after");
+            assert_eq!(projection.text(), "before strong after");
         }
 
         unsafe { yu_storage_session_destroy(raw) };
@@ -14841,7 +14827,7 @@ mod tests {
                 .session
                 .visual_text_for_visual_state()
                 .expect("projection");
-            projected_utf8(&projection)
+            projection.text().to_owned()
         };
         let source_strong = source.find("**粗体**").expect("source strong") as u64;
         let source_strong_end = source_strong + "**粗体**".len() as u64;
