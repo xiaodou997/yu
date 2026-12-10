@@ -947,7 +947,7 @@ final class StorageBridge {
     }
 
     func localImageAccess() throws -> LocalImageAccess {
-        let json = try copyByteBuffer { output, capacity, written in
+        let json = try Self.copyByteBuffer { output, capacity, written in
             yu_storage_session_copy_local_image_access(handle, output, capacity, written)
         }
         return try JSONDecoder().decode(LocalImageAccess.self, from: Data(json))
@@ -1907,15 +1907,10 @@ final class StorageBridge {
     static func imageURI(forLocalPath path: String) throws -> String {
         let bytes = Array(path.utf8)
         return try bytes.withUnsafeBufferPointer { input in
-            var count = 0
-            var status = yu_storage_encode_local_image_path(input.baseAddress, input.count, nil, 0, &count)
-            guard status == StorageStatus.ok else { throw BridgeError.operation(status) }
-            var result = [UInt8](repeating: 0, count: count)
-            status = result.withUnsafeMutableBufferPointer { output in
-                yu_storage_encode_local_image_path(input.baseAddress, input.count, output.baseAddress, output.count, &count)
+            let result = try copyByteBuffer { output, capacity, written in
+                yu_storage_encode_local_image_path(input.baseAddress, input.count, output, capacity, written)
             }
-            guard status == StorageStatus.ok else { throw BridgeError.operation(status) }
-            return String(decoding: result.prefix(count), as: UTF8.self)
+            return String(decoding: result, as: UTF8.self)
         }
     }
 
@@ -2132,7 +2127,7 @@ final class StorageBridge {
     }
 
     func copySelectionPayload(revision: UInt64) throws -> FragmentPayload {
-        let json = try copyByteBuffer { output, capacity, written in
+        let json = try Self.copyByteBuffer { output, capacity, written in
             yu_storage_session_copy_selection(handle, revision, UInt8(YU_STORAGE_CLIPBOARD_FRAGMENTS), output, capacity, written)
         }
         return try JSONDecoder().decode(FragmentPayload.self, from: Data(json))
@@ -2431,17 +2426,11 @@ final class StorageBridge {
         let targetBytes = Array(target.path.utf8)
         return try rootBytes.withUnsafeBufferPointer { rootBuffer in
             try targetBytes.withUnsafeBufferPointer { targetBuffer in
-                var count = 0
-                let measured = yu_storage_recovery_copy_path(rootBuffer.baseAddress, rootBuffer.count,
-                    targetBuffer.baseAddress, targetBuffer.count, nil, 0, &count)
-                guard measured == StorageStatus.ok, count > 0 else { throw BridgeError.operation(measured) }
-                var bytes = [UInt8](repeating: 0, count: count)
-                let status = bytes.withUnsafeMutableBufferPointer {
+                let bytes = try copyByteBuffer(allowEmpty: false) { output, capacity, written in
                     yu_storage_recovery_copy_path(rootBuffer.baseAddress, rootBuffer.count,
-                        targetBuffer.baseAddress, targetBuffer.count, $0.baseAddress, $0.count, &count)
+                        targetBuffer.baseAddress, targetBuffer.count, output, capacity, written)
                 }
-                guard status == StorageStatus.ok, count > 0, count <= bytes.count else { throw BridgeError.operation(status) }
-                return URL(fileURLWithPath: String(decoding: bytes.prefix(count), as: UTF8.self))
+                return URL(fileURLWithPath: String(decoding: bytes, as: UTF8.self))
             }
         }
     }
@@ -2449,15 +2438,10 @@ final class StorageBridge {
     static func recoveryTarget(at record: URL) throws -> URL {
         let path = Array(record.path.utf8)
         return try path.withUnsafeBufferPointer { buffer in
-            var length = 0
-            let measured = yu_storage_recovery_copy_target(buffer.baseAddress, buffer.count, nil, 0, &length)
-            guard measured == StorageStatus.ok, length > 0 else { throw BridgeError.operation(measured) }
-            var bytes = [UInt8](repeating: 0, count: length)
-            let status = bytes.withUnsafeMutableBufferPointer {
-                yu_storage_recovery_copy_target(buffer.baseAddress, buffer.count, $0.baseAddress, $0.count, &length)
+            let bytes = try copyByteBuffer(allowEmpty: false) { output, capacity, written in
+                yu_storage_recovery_copy_target(buffer.baseAddress, buffer.count, output, capacity, written)
             }
-            guard status == StorageStatus.ok, length > 0, length <= bytes.count else { throw BridgeError.operation(status) }
-            return URL(fileURLWithPath: String(decoding: bytes.prefix(length), as: UTF8.self))
+            return URL(fileURLWithPath: String(decoding: bytes, as: UTF8.self))
         }
     }
 
@@ -2519,15 +2503,17 @@ final class StorageBridge {
     }
 
     private func copyBytesThrowing(_ operation: CopyBytesOperation) throws -> String {
-        String(decoding: try copyByteBuffer(operation), as: UTF8.self)
+        String(decoding: try Self.copyByteBuffer(operation), as: UTF8.self)
     }
 
     // The slice retains Swift-owned storage, never an escaped FFI pointer.
-    // JSON can consume the bytes directly; text decoding remains a separate step.
-    private func copyByteBuffer(_ operation: CopyBytesOperation) throws -> ArraySlice<UInt8> {
+    // Recovery paths must reject empty results in both phases, before URL creation.
+    private static func copyByteBuffer(
+        allowEmpty: Bool = true, _ operation: CopyBytesOperation
+    ) throws -> ArraySlice<UInt8> {
         var required = 0
         let sizeStatus = operation(nil, 0, &required)
-        guard sizeStatus == StorageStatus.ok else {
+        guard sizeStatus == StorageStatus.ok, allowEmpty || required > 0 else {
             throw BridgeError.operation(sizeStatus)
         }
         guard required >= 0 else { throw BridgeError.operation(StorageStatus.editorError) }
@@ -2536,7 +2522,8 @@ final class StorageBridge {
         let copyStatus = bytes.withUnsafeMutableBufferPointer { buffer in
             operation(buffer.baseAddress, buffer.count, &written)
         }
-        guard copyStatus == StorageStatus.ok, written >= 0, written <= bytes.count else {
+        guard copyStatus == StorageStatus.ok, written >= 0, written <= bytes.count,
+              allowEmpty || written > 0 else {
             throw BridgeError.operation(copyStatus)
         }
         return bytes.prefix(written)
