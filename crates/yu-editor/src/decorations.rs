@@ -404,20 +404,10 @@ impl DecorationCache {
     pub fn retain_blocks(&mut self, markdown: &MarkdownDocument) {
         self.retire_stale_references(markdown);
         self.toc.bind(markdown.revision());
-        let before = self.entries.len();
-        let blocks = markdown.blocks();
-        self.entries.retain(|entry| {
-            blocks
-                .block_index_for_offset(entry.range.start())
-                .and_then(|index| blocks.get(index))
-                .is_some_and(|block| {
-                    block.range() == entry.range
-                        && block.kind() == entry.kind
-                        && entry.context_key == markdown.presentation_context_key(block.range())
-                })
+        let dropped = crate::cache::retain_blocks(&mut self.entries, markdown, |entry| {
+            (entry.range, entry.kind, entry.context_key)
         });
-        let dropped = before.saturating_sub(self.entries.len());
-        self.stats.invalidated = self.stats.invalidated.saturating_add(dropped as u64);
+        self.stats.invalidated = self.stats.invalidated.saturating_add(dropped);
     }
 
     /// 丢掉全部装饰。
@@ -447,16 +437,11 @@ impl DecorationCache {
     }
 
     fn retire_stale(&mut self, revision: Revision) {
-        let stale = self
-            .entries
-            .iter()
-            .filter(|entry| entry.decorations.revision() != revision)
-            .count();
-        if stale > 0 {
-            self.stats.invalidated = self.stats.invalidated.saturating_add(stale as u64);
-            self.entries
-                .retain(|entry| entry.decorations.revision() == revision);
-        }
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| entry.decorations.revision() == revision);
+        let stale = before - self.entries.len();
+        self.stats.invalidated = self.stats.invalidated.saturating_add(stale as u64);
     }
 }
 

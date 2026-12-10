@@ -12,6 +12,7 @@ mod anchor;
 pub use anchor::document_anchor_target;
 mod blockinput;
 mod blockview;
+mod cache;
 mod command;
 mod decorations;
 mod document;

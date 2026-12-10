@@ -266,16 +266,11 @@ impl LayoutCache {
 
     fn prepare(&mut self, snapshot: &TextSnapshot) {
         let current_revision = snapshot.revision();
-        let stale = self
-            .entries
-            .iter()
-            .filter(|entry| entry.layout.revision() != current_revision)
-            .count();
-        if stale > 0 {
-            self.stats.invalidated = self.stats.invalidated.saturating_add(stale as u64);
-            self.entries
-                .retain(|entry| entry.layout.revision() == current_revision);
-        }
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| entry.layout.revision() == current_revision);
+        let stale = before - self.entries.len();
+        self.stats.invalidated = self.stats.invalidated.saturating_add(stale as u64);
     }
 
     fn insert(&mut self, key: LayoutKey, layout: BlockView) -> &BlockView {
@@ -354,20 +349,10 @@ impl LayoutCache {
 
     /// Retains only entries whose block range and kind still exist.
     pub fn retain_blocks(&mut self, markdown: &MarkdownDocument) {
-        let before = self.entries.len();
-        let blocks = markdown.blocks();
-        self.entries.retain(|entry| {
-            blocks
-                .block_index_for_offset(entry.key.range.start())
-                .and_then(|index| blocks.get(index))
-                .is_some_and(|block| {
-                    block.range() == entry.key.range
-                        && block.kind() == entry.key.kind
-                        && entry.key.context_key == markdown.presentation_context_key(block.range())
-                })
+        let dropped = crate::cache::retain_blocks(&mut self.entries, markdown, |entry| {
+            (entry.key.range, entry.key.kind, entry.key.context_key)
         });
-        let dropped = before.saturating_sub(self.entries.len());
-        self.stats.invalidated = self.stats.invalidated.saturating_add(dropped as u64);
+        self.stats.invalidated = self.stats.invalidated.saturating_add(dropped);
     }
 
     /// Drops every cached layout, for example when a document is reset.
