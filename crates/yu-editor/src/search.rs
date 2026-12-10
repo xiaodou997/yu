@@ -45,7 +45,7 @@
 
 use caseless::Caseless;
 use unicode_segmentation::UnicodeSegmentation;
-use yu_core::{Revision, TextRange};
+use yu_core::{ByteOffset, Revision, TextRange};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -61,7 +61,7 @@ impl Default for SearchOptions {
         }
     }
 }
-use yu_text::TextSnapshot;
+use yu_text::{ChangeSet, TextChange, TextSnapshot};
 
 /// 一份查询在一版源码上的全部匹配。
 ///
@@ -89,13 +89,107 @@ impl SearchState {
         options: SearchOptions,
     ) -> Self {
         let query = query.into();
-        let matches = find_matches(snapshot.as_str(), &query, options);
+        let matches = if query.is_empty() {
+            Vec::new()
+        } else {
+            find_matches(snapshot.as_str(), &query, options)
+        };
         Self {
             revision: snapshot.revision(),
             query,
             options,
             matches,
         }
+    }
+
+    /// Update from a successful transaction. Retain the full matcher whenever
+    /// local matching cannot prove the same greedy, non-overlapping results.
+    pub(crate) fn after_edit(&self, snapshot: &TextSnapshot, changes: &ChangeSet) -> Self {
+        let matches = if self.query.is_empty() {
+            Some(Vec::new())
+        } else if self.revision == changes.before() && snapshot.revision() == changes.after() {
+            match changes.changes() {
+                [] => Some(self.matches.clone()),
+                [change] if self.options.match_case && !self.options.whole_words => {
+                    self.literal_edit_matches(snapshot, *change)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Self {
+            revision: snapshot.revision(),
+            query: self.query.clone(),
+            options: self.options,
+            matches: matches.unwrap_or_else(|| {
+                find_matches(snapshot.as_str(), &self.query, self.options)
+            }),
+        }
+    }
+
+    fn literal_edit_matches(
+        &self,
+        snapshot: &TextSnapshot,
+        change: TextChange,
+    ) -> Option<Vec<TextRange>> {
+        // Only a single edit, a nonempty literal and unchanged source outside
+        // that edit may use this path. Bound temporary storage for large edits.
+        const MAX_LOCAL_BYTES: u64 = 64 * 1024;
+        let context = u64::try_from(self.query.len()).ok()?.checked_sub(1)?;
+        let old = change.old_range();
+        let new = change.new_range();
+        let prefix = self.matches.partition_point(|hit| hit.end() <= old.start());
+        let suffix = self.matches.partition_point(|hit| hit.start() < old.end());
+        let prefix_end = self.matches[..prefix]
+            .last()
+            .map_or(ByteOffset::ZERO, |hit| hit.end());
+        // Any candidate that starts earlier than this context and after the
+        // retained prefix ends was unchanged and could not have been a hit.
+        let start = prefix_end.get().max(old.start().get().saturating_sub(context));
+        // The old greedy matcher has no hit crossing this cut in the suffix.
+        let old_cut = self.matches[..suffix]
+            .last()
+            .map_or(old.end(), |hit| old.end().max(hit.end()));
+        let cut = new.end().checked_add(old_cut.get() - old.end().get())?;
+        let len = snapshot.len_bytes();
+        if cut > len {
+            return None;
+        }
+        // Include enough lookahead to see every possible hit starting before
+        // the cut, even if it would end on the other side.
+        let end = cut.get().saturating_add(context).min(len.get());
+        let start = nearby_boundary(snapshot, start, false)?;
+        let end = nearby_boundary(snapshot, end, true)?;
+        let range = TextRange::new(start, end)?;
+        if range.len() > MAX_LOCAL_BYTES {
+            return None;
+        }
+        let text = crate::document::read_source_range(snapshot, range).ok()?;
+        let local = find_matches(&text, &self.query, self.options);
+        let mut matches = Vec::with_capacity(prefix + self.matches.len() - suffix + local.len());
+        matches.extend_from_slice(&self.matches[..prefix]);
+        for hit in local {
+            let from = start.checked_add(hit.start().get())?;
+            if from >= cut {
+                break;
+            }
+            let to = start.checked_add(hit.end().get())?;
+            if to > cut {
+                // A crossing hit can shift every later match (e.g. "aa" in
+                // a long run of 'a'). Without convergence, scan the full text.
+                return None;
+            }
+            matches.push(TextRange::new(from, to)?);
+        }
+        // Neither greedy scan has a crossing hit at the cut. Both can resume
+        // in exactly the same unchanged suffix, regardless of self-overlap.
+        for hit in &self.matches[suffix..] {
+            let from = new.end().checked_add(hit.start().get() - old.end().get())?;
+            let to = new.end().checked_add(hit.end().get() - old.end().get())?;
+            matches.push(TextRange::new(from, to)?);
+        }
+        Some(matches)
     }
 
     #[must_use]
@@ -163,6 +257,19 @@ impl SearchState {
             .ok()
             .filter(|index| self.matches[*index] == selection)
     }
+}
+
+// The context is measured in bytes; expand to complete UTF-8 scalars before
+// passing the bounded source range to the existing string matcher.
+fn nearby_boundary(snapshot: &TextSnapshot, offset: u64, forward: bool) -> Option<ByteOffset> {
+    (0..=3).find_map(|distance| {
+        let at = ByteOffset::new(if forward {
+            offset.checked_add(distance)?
+        } else {
+            offset.checked_sub(distance)?
+        });
+        snapshot.chunk_cursor(at).ok().map(|_| at)
+    })
 }
 
 fn find_matches(source: &str, query: &str, options: SearchOptions) -> Vec<TextRange> {
@@ -241,8 +348,7 @@ fn find_matches(source: &str, query: &str, options: SearchOptions) -> Vec<TextRa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yu_core::ByteOffset;
-    use yu_text::TextBuffer;
+    use yu_text::{Edit, TextBuffer, Transaction, retained_snapshot_stats};
 
     fn snapshot(source: &str) -> TextSnapshot {
         TextBuffer::new(source).snapshot()
@@ -361,6 +467,108 @@ mod tests {
         let state = SearchState::new(&snapshot("abc"), "");
         assert!(state.is_empty());
         assert_eq!(state.matches(), &[]);
+    }
+
+    #[test]
+    fn local_literal_edits_match_full_search_at_all_fixture_boundaries() {
+        for (source, query) in [
+            ("aaaaaa", "aa"),
+            ("abababa", "aba"),
+            ("ab🙂ab\r\nab", "ab"),
+            ("羽🙂羽🙂羽", "羽🙂"),
+            ("a\r\na\r\n", "\r\n"),
+            ("none", "longer than source"),
+        ] {
+            let boundaries: Vec<_> = source.char_indices()
+                .map(|(offset, _)| offset)
+                .chain(std::iter::once(source.len()))
+                .collect();
+            for &start in &boundaries {
+                for &end in boundaries.iter().filter(|&&end| end >= start) {
+                    for insert in ["", "a", "ab", "🙂", "\r\n"] {
+                        let mut buffer = TextBuffer::new(source);
+                        let before = SearchState::new(&buffer.snapshot(), query);
+                        let applied = buffer.apply(&Transaction::new(
+                            buffer.revision(),
+                            [Edit::new(range(start as u64, end as u64), insert)],
+                        )).expect("edit");
+                        let next = applied.result_snapshot();
+                        let actual = before.after_edit(next, applied.change_set());
+                        assert_eq!(
+                            actual, SearchState::new(next, query),
+                            "{source:?} {query:?} {start}..{end} {insert:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_search_avoids_flattening_and_rejects_crossing_hits() {
+        let source = format!("needle\n{}\nneedle\n", "ordinary text羽🙂\n".repeat(4_000));
+        let mut buffer = TextBuffer::new(source);
+        let before = SearchState::new(&buffer.snapshot(), "needle");
+        let applied = buffer.apply(&Transaction::new(
+            buffer.revision(),
+            [Edit::new(range(9, 9), "more ")],
+        )).expect("local edit");
+        let next = applied.result_snapshot();
+        assert!(before.literal_edit_matches(next, applied.change_set().changes()[0]).is_some());
+        let actual = before.after_edit(next, applied.change_set());
+        assert_eq!(
+            retained_snapshot_stats(std::slice::from_ref(next)).materialized_buffers(), 0
+        );
+        assert_eq!(actual, SearchState::new(next, "needle"));
+
+        let mut buffer = TextBuffer::new("aaaaaa");
+        let before = SearchState::new(&buffer.snapshot(), "aa");
+        let applied = buffer.apply(&Transaction::new(
+            buffer.revision(), [Edit::new(range(0, 0), "a")],
+        )).expect("overlap");
+        let next = applied.result_snapshot();
+        assert!(before.literal_edit_matches(next, applied.change_set().changes()[0]).is_none());
+        assert_eq!(
+            before.after_edit(next, applied.change_set()), SearchState::new(next, "aa")
+        );
+    }
+
+    #[test]
+    fn search_updates_keep_complex_options_and_multi_edit_fallbacks() {
+        for options in [
+            SearchOptions::default(),
+            SearchOptions { match_case: false, whole_words: false },
+            SearchOptions { match_case: false, whole_words: true },
+            SearchOptions { match_case: true, whole_words: true },
+        ] {
+            let mut buffer = TextBuffer::new("Straße STRASSE");
+            let before = SearchState::with_options(&buffer.snapshot(), "strasse", options);
+            let applied = buffer.apply(&Transaction::new(
+                buffer.revision(),
+                [Edit::new(range(0, 0), "x"), Edit::new(range(8, 8), "y")],
+            )).expect("multi edit");
+            let next = applied.result_snapshot();
+            assert_eq!(
+                before.after_edit(next, applied.change_set()),
+                SearchState::with_options(next, "strasse", options)
+            );
+            let before = SearchState::with_options(next, "strasse", options);
+            let applied = buffer.apply(&Transaction::new(
+                buffer.revision(), std::iter::empty::<Edit>(),
+            )).expect("empty edit");
+            let next = applied.result_snapshot();
+            let actual = before.after_edit(next, applied.change_set());
+            assert_eq!(actual.revision(), next.revision());
+            assert_eq!(actual.matches(), before.matches());
+            assert_eq!(
+                retained_snapshot_stats(std::slice::from_ref(next)).materialized_buffers(), 0
+            );
+        }
+        let source = snapshot("not empty");
+        assert!(SearchState::new(&source, "").is_empty());
+        assert_eq!(
+            retained_snapshot_stats(std::slice::from_ref(&source)).materialized_buffers(), 0
+        );
     }
 
     #[test]

@@ -391,15 +391,13 @@ impl EditorDocument {
         .then_some(incremental.reparsed_range());
         self.presentation.markdown = Arc::new(incremental.into_document());
         self.remember_image_destinations(image_range);
-        // 匹配是 `(TextSnapshot, query)` 的纯函数，源码变了就得重扫。没有人
-        // 在搜索时这里一分钱不花；有人在搜索时，代价是一次全文子串扫描——
-        // 装饰与布局是增量的，这一个不是，因为一次编辑可以让任意远处的匹配
-        // 出现或消失（`ab` 中间插一个字符）。
+        // Search keeps canonical, non-overlapping source ranges. A local
+        // update may reuse them only when the greedy matcher converges;
+        // otherwise retain the full search for correctness.
         if let Some(state) = self.presentation.search.as_ref() {
-            self.presentation.search = Some(Arc::new(SearchState::with_options(
+            self.presentation.search = Some(Arc::new(state.after_edit(
                 applied.result_snapshot(),
-                state.query(),
-                state.options(),
+                applied.change_set(),
             )));
         }
         self.state.last_source_change = source_change_from_applied(&before_snapshot, &applied)?;
@@ -2433,7 +2431,7 @@ fn source_line(
     })
 }
 
-fn read_source_range(
+pub(crate) fn read_source_range(
     snapshot: &TextSnapshot,
     range: TextRange,
 ) -> Result<String, EditorDocumentError> {
