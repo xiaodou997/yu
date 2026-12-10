@@ -276,24 +276,27 @@ fn find_matches(source: &str, query: &str, options: SearchOptions) -> Vec<TextRa
     if query.is_empty() {
         return Vec::new();
     }
-    let words = options.whole_words.then(|| {
-        source
-            .split_word_bound_indices()
-            .map(|(offset, _)| offset)
-            .chain(std::iter::once(source.len()))
-            .collect::<Vec<_>>()
-    });
+    // Whole-word segmentation is only needed after a candidate maps back
+    // to complete source scalars. In particular, misses need no word index.
+    let mut words = None;
+    // ASCII default case folding changes only A-Z to a-z, with one byte
+    // per scalar. Every offset remains a valid source boundary.
+    let identity_offsets = options.match_case || source.is_ascii();
     let mut folded = String::new();
     let mut boundaries = Vec::new();
     let wanted;
     let (text, needle) = if options.match_case {
         (source, query)
     } else {
-        for (offset, scalar) in source.char_indices() {
-            boundaries.push((folded.len(), offset));
-            folded.extend(std::iter::once(scalar).default_case_fold());
+        if identity_offsets {
+            folded = source.to_ascii_lowercase();
+        } else {
+            for (offset, scalar) in source.char_indices() {
+                boundaries.push((folded.len(), offset));
+                folded.extend(std::iter::once(scalar).default_case_fold());
+            }
+            boundaries.push((folded.len(), source.len()));
         }
-        boundaries.push((folded.len(), source.len()));
         wanted = query.chars().default_case_fold().collect::<String>();
         (folded.as_str(), wanted.as_str())
     };
@@ -301,7 +304,7 @@ fn find_matches(source: &str, query: &str, options: SearchOptions) -> Vec<TextRa
         return Vec::new();
     }
     let source_offset = |offset| {
-        if options.match_case {
+        if identity_offsets {
             Some(offset)
         } else {
             boundaries
@@ -318,9 +321,17 @@ fn find_matches(source: &str, query: &str, options: SearchOptions) -> Vec<TextRa
         let mapped = source_offset(start)
             .zip(source_offset(end))
             .filter(|&(from, to)| {
-                words.as_ref().is_none_or(|bounds| {
-                    bounds.binary_search(&from).is_ok() && bounds.binary_search(&to).is_ok()
-                })
+                if !options.whole_words {
+                    return true;
+                }
+                let bounds = words.get_or_insert_with(|| {
+                    source
+                        .split_word_bound_indices()
+                        .map(|(offset, _)| offset)
+                        .chain(std::iter::once(source.len()))
+                        .collect::<Vec<_>>()
+                });
+                bounds.binary_search(&from).is_ok() && bounds.binary_search(&to).is_ok()
             });
         if let Some((from, to)) = mapped {
             matches.push(
@@ -383,6 +394,37 @@ mod tests {
             SearchState::with_options(&snapshot("İ"), "i\u{307}", options).matches(),
             &[range(0, 2)]
         );
+    }
+
+    #[test]
+    fn ascii_source_preserves_full_unicode_query_folding() {
+        let text = snapshot("SS ss sss K k Kelvin FI fi");
+        for (query, expected) in [
+            ("ß", vec![range(0, 2), range(3, 5), range(6, 8)]),
+            ("K", vec![range(10, 11), range(12, 13), range(14, 15)]),
+            ("ﬁ", vec![range(21, 23), range(24, 26)]),
+            ("İ", vec![]),
+        ] {
+            let options = SearchOptions {
+                match_case: false,
+                whole_words: false,
+            };
+            assert_eq!(
+                SearchState::with_options(&text, query, options).matches(),
+                expected,
+                "{query:?}"
+            );
+        }
+        let options = SearchOptions {
+            match_case: false,
+            whole_words: true,
+        };
+        assert_eq!(
+            SearchState::with_options(&text, "ß", options).matches(),
+            &[range(0, 2), range(3, 5)]
+        );
+        assert!(SearchState::with_options(&text, "missing", options).is_empty());
+        assert!(SearchState::with_options(&snapshot("ß"), "s", options).is_empty());
     }
 
     #[test]
