@@ -265,7 +265,7 @@ impl PresentationTree {
         else {
             return;
         };
-        let original = self.nodes[root].children.clone();
+        let original = std::mem::take(&mut self.nodes[root].children);
         let mut children = Vec::with_capacity(original.len());
         for (index, &id) in original.iter().enumerate() {
             children.push(id);
@@ -275,26 +275,10 @@ impl PresentationTree {
                 .map_or(source.len_bytes().get() as usize, |next| {
                     self.nodes[*next].source.start().get() as usize
                 });
-            let Ok(chunks) = source.chunk_cursor(ByteOffset::new(start as u64)) else {
+            if end as u64 <= self.nodes[id].source.end().get() {
                 continue;
-            };
-            let mut newlines = Vec::new();
-            'chunks: for chunk in chunks {
-                for (index, byte) in chunk.text().bytes().enumerate() {
-                    let offset = chunk.start().get() as usize + index;
-                    if offset >= end {
-                        break 'chunks;
-                    }
-                    if offset < start {
-                        continue;
-                    }
-                    match byte {
-                        b'\n' => newlines.push(offset),
-                        b'\r' | b' ' | b'\t' => {}
-                        _ => newlines.clear(),
-                    }
-                }
             }
+            let newlines = trailing_newlines(source, start, end);
             // Two or three newlines only separate blocks. Each additional pair
             // represents an empty paragraph, not two independently tall rows.
             for line in (2..newlines.len().saturating_sub(1)).step_by(2) {
@@ -498,6 +482,63 @@ impl PresentationTree {
     }
 }
 
+/// The old forward scan discarded every newline before the last nonblank
+/// byte. Seek to the interval's end and visit only that surviving suffix.
+/// Keep byte-level LF/CR/space/tab semantics, including split CRLF chunks.
+fn trailing_newlines(source: &TextSnapshot, start: usize, end: usize) -> Vec<usize> {
+    let mut newlines = Vec::new();
+    let mut end = end.min(source.len_bytes().get() as usize);
+    if start >= end {
+        return newlines;
+    }
+    let Ok(mut cursor) = source.chunk_cursor(ByteOffset::new(start as u64)) else {
+        return newlines;
+    };
+    let Some(first) = cursor.next() else {
+        return newlines;
+    };
+    // Most short block boundaries lie in the same chunk; avoid a second seek.
+    let mut chunk = if first.end().get() as usize >= end {
+        Some(first)
+    } else {
+        let offset = ByteOffset::new(end as u64);
+        let Ok(mut cursor) = source.chunk_cursor(offset) else {
+            // If end is inside a UTF-8 scalar, its preceding byte is not ASCII
+            // whitespace and the forward scan would have cleared the suffix.
+            return newlines;
+        };
+        cursor
+            .next()
+            .filter(|chunk| chunk.start() < offset)
+            .or_else(|| source.chunk_before(offset).ok().flatten())
+    };
+    while let Some(part) = chunk {
+        let base = part.start().get() as usize;
+        let lo = start.saturating_sub(base);
+        let hi = end.min(part.end().get() as usize).saturating_sub(base);
+        if lo >= hi {
+            break;
+        }
+        for (index, &byte) in part.text().as_bytes()[lo..hi].iter().enumerate().rev() {
+            match byte {
+                b'\n' => newlines.push(base + lo + index),
+                b'\r' | b' ' | b'\t' => {}
+                _ => {
+                    newlines.reverse();
+                    return newlines;
+                }
+            }
+        }
+        if base <= start {
+            break;
+        }
+        end = base;
+        chunk = source.chunk_before(part.start()).ok().flatten();
+    }
+    newlines.reverse();
+    newlines
+}
+
 fn ordered_start(tree: &Tree, start: u32, source: &TextSnapshot) -> u64 {
     if tree.kind() != NodeKind::OrderedList {
         return 1;
@@ -563,6 +604,67 @@ fn has_separating_blank_line(tree: &Tree, start: u32, source: &TextSnapshot) -> 
 mod tests {
     use super::*;
     use yu_text::TextBuffer;
+
+    #[test]
+    fn trailing_newlines_match_forward_scan_across_chunk_boundaries() {
+        fn expected(text: &str, start: usize, end: usize) -> Vec<usize> {
+            let end = end.min(text.len());
+            let mut newlines = Vec::new();
+            if start >= end || !text.is_char_boundary(start) {
+                return newlines;
+            }
+            for (index, &byte) in text.as_bytes()[start..end].iter().enumerate() {
+                match byte {
+                    b'\n' => newlines.push(start + index),
+                    b'\r' | b' ' | b'\t' => {}
+                    _ => newlines.clear(),
+                }
+            }
+            newlines
+        }
+        let small = "羽\r\n \t\r\n\n🙂\n\n \n\t";
+        let snapshot = TextBuffer::new(small).snapshot();
+        for start in 0..=small.len() + 1 {
+            for end in 0..=small.len() + 1 {
+                assert_eq!(
+                    trailing_newlines(&snapshot, start, end),
+                    expected(small, start, end),
+                    "{start}..{end}"
+                );
+            }
+        }
+
+        let mut large = "羽🙂 body\r\n".repeat(2_000);
+        let body_end = large.len();
+        large.push_str(&" \t\r\n".repeat(2_000));
+        let whitespace_end = large.len();
+        large.push_str("后\n\n");
+        let snapshot = TextBuffer::new(large.as_str()).snapshot();
+        let chunks = snapshot.chunks().collect::<Vec<_>>();
+        assert!(chunks.len() > 1);
+        let mut probes = vec![0, body_end, whitespace_end, large.len(), whitespace_end + 1];
+        for chunk in chunks {
+            let at = chunk.start().get() as usize;
+            if at >= body_end && at <= whitespace_end {
+                probes.push(at);
+                probes.push(at.saturating_add(1));
+            }
+        }
+        for end in probes {
+            for start in [0, body_end, body_end + 1, whitespace_end] {
+                assert_eq!(
+                    trailing_newlines(&snapshot, start, end),
+                    expected(&large, start, end),
+                    "{start}..{end}"
+                );
+            }
+        }
+        assert_eq!(
+            yu_text::retained_snapshot_stats(std::slice::from_ref(&snapshot))
+                .materialized_buffers(),
+            0
+        );
+    }
 
     #[test]
     fn first_heading_context_changes_without_invalidating_later_headings() {
