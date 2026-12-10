@@ -2,6 +2,12 @@
 
 use super::*;
 
+enum ViewportProjection {
+    Canonical,
+    SelectionReveal,
+    Composition,
+}
+
 /// Source-bound presentation input and its local paragraph/viewport caches.
 /// This type has no text buffer, transaction, undo, or composition commands.
 /// A worker can measure it without constructing another editor session.
@@ -1111,16 +1117,36 @@ impl LayoutContext {
         self.viewport.stats()
     }
 
+    // Restore the working viewport even when a measurement fails or is cancelled.
+    fn with_viewport<T>(&mut self, work: impl FnOnce(&mut Self, &mut ViewportLayout) -> T) -> T {
+        let mut layout = std::mem::take(&mut self.viewport);
+        let result = work(self, &mut layout);
+        self.viewport = layout;
+        result
+    }
+
     /// Measures only the estimated/visible block window and returns block
     /// metadata for a future scene or renderer.
     pub fn visible_blocks(
         &mut self,
         viewport: ViewportSpan,
     ) -> Result<ViewportSnapshot, EditorDocumentError> {
-        let mut layout = std::mem::take(&mut self.viewport);
-        let result = self.measure_visible_blocks(&mut layout, viewport);
-        self.viewport = layout;
-        result
+        self.with_viewport(|context, layout| {
+            context.measure_window(
+                layout,
+                viewport,
+                LayoutBackend::Metrics,
+                ViewportProjection::Canonical,
+                |ctx, index, config, _| {
+                    if ctx.has_saved_table_widths(index) {
+                        Ok(ctx.block_layout_for_visual_state(index, config)?.height())
+                    } else {
+                        let lines = ctx.block_layout(index, config)?.lines().len();
+                        Ok(config.line_height() * lines as f32)
+                    }
+                },
+            )
+        })
     }
 
     /// Measures the visible block window with a caller-provided shaping
@@ -1149,15 +1175,16 @@ impl LayoutContext {
         S: ShapingProvider,
         F: Fn(ImageSpan) -> Option<ImageIntrinsicSize>,
     {
-        let mut layout = std::mem::take(&mut self.viewport);
-        let result = self.measure_visible_blocks_with_shaper_and_images(
-            &mut layout,
-            viewport,
-            shaper,
-            &image_resolver,
-        );
-        self.viewport = layout;
-        result
+        self.with_viewport(|ctx, layout| {
+            ctx.measure_shaped_window(
+                layout,
+                viewport,
+                ViewportProjection::Canonical,
+                shaper,
+                &image_resolver,
+                &mut || false,
+            )
+        })
     }
 
     /// Measures the visible window with the active IME overlay projected into
@@ -1189,23 +1216,16 @@ impl LayoutContext {
         S: ShapingProvider,
         F: Fn(ImageSpan) -> Option<ImageIntrinsicSize>,
     {
-        if self.composition.is_none() {
-            return self.visible_blocks_with_shaper_and_image_resolver(
+        self.with_viewport(|ctx, layout| {
+            ctx.measure_shaped_window(
+                layout,
                 viewport,
+                ViewportProjection::Composition,
                 shaper,
-                image_resolver,
-            );
-        }
-        let mut layout = std::mem::take(&mut self.viewport);
-        let result = self.measure_visible_blocks_with_composition_and_images(
-            &mut layout,
-            viewport,
-            shaper,
-            &image_resolver,
-            &mut || false,
-        );
-        self.viewport = layout;
-        result
+                &image_resolver,
+                &mut || false,
+            )
+        })
     }
 
     /// Measures the viewport using the document's complete transient visual
@@ -1277,34 +1297,23 @@ impl LayoutContext {
         if should_cancel() {
             return Err(EditorDocumentError::Cancelled);
         }
-        let mut layout = std::mem::take(&mut self.viewport);
-        let result = if self.composition.is_some() {
-            self.measure_visible_blocks_with_composition_and_images(
-                &mut layout,
+        self.with_viewport(|ctx, layout| {
+            let projection = if ctx.composition.is_some() {
+                ViewportProjection::Composition
+            } else if ctx.selection_reveal_block_index().is_some() {
+                ViewportProjection::SelectionReveal
+            } else {
+                ViewportProjection::Canonical
+            };
+            ctx.measure_shaped_window(
+                layout,
                 viewport,
+                projection,
                 shaper,
                 image_resolver,
                 should_cancel,
             )
-        } else if self.selection_reveal_block_index().is_some() {
-            self.measure_visible_blocks_with_selection_reveal_and_images(
-                &mut layout,
-                viewport,
-                shaper,
-                image_resolver,
-                should_cancel,
-            )
-        } else {
-            self.measure_visible_blocks_with_shaper_and_images_cancelable(
-                &mut layout,
-                viewport,
-                shaper,
-                image_resolver,
-                should_cancel,
-            )
-        };
-        self.viewport = layout;
-        result
+        })
     }
 
     /// Resolves the current focus caret into a revision-bound scroll request.
@@ -1318,10 +1327,9 @@ impl LayoutContext {
         viewport: ViewportSpan,
         margin: f32,
     ) -> Result<CaretScrollRequest, EditorDocumentError> {
-        let mut layout = std::mem::take(&mut self.viewport);
-        let result = self.measure_caret_scroll_request_metrics(&mut layout, viewport, margin);
-        self.viewport = layout;
-        result
+        self.with_viewport(|ctx, layout| {
+            ctx.measure_caret_scroll_request_metrics(layout, viewport, margin)
+        })
     }
 
     /// Shaping-aware variant of [`Self::caret_scroll_request`]. Its measured
@@ -1623,254 +1631,90 @@ impl LayoutContext {
         lower.map_or(after, |lower| after.max(margin(&lower_path, lower, false)))
     }
 
-    pub(super) fn measure_visible_blocks(
+    fn measure_shaped_window<S, F, C>(
         &mut self,
         layout: &mut ViewportLayout,
         viewport: ViewportSpan,
-    ) -> Result<ViewportSnapshot, EditorDocumentError> {
-        layout
-            .set_backend(LayoutBackend::Metrics)
-            .map_err(EditorDocumentError::Viewport)?;
-        let mut range = layout
-            .visible_range(&self.markdown, viewport)
-            .map_err(EditorDocumentError::Viewport)?;
-        let config = layout.config().layout();
-        for _ in 0..8 {
-            let mut changed = false;
-            for index in range.start()..range.end() {
-                let content_height = if self.has_saved_table_widths(index) {
-                    self.block_layout_for_visual_state(index, config)?.height()
-                } else {
-                    config.line_height() * self.block_layout(index, config)?.lines().len() as f32
-                };
-                let height = self.block_box_height(index, content_height, config);
-                changed |= layout
-                    .set_block_height(index, height)
-                    .map_err(EditorDocumentError::Viewport)?;
-            }
-            let next = layout
-                .visible_range(&self.markdown, viewport)
-                .map_err(EditorDocumentError::Viewport)?;
-            if next == range || !changed {
-                break;
-            }
-            range = next;
-        }
-        layout
-            .snapshot(&self.markdown, range)
-            .map_err(EditorDocumentError::Viewport)
-    }
-
-    pub(super) fn measure_visible_blocks_with_shaper_and_images<S, F>(
-        &mut self,
-        layout: &mut ViewportLayout,
-        viewport: ViewportSpan,
+        projection: ViewportProjection,
         shaper: &S,
         image_resolver: &F,
+        should_cancel: &mut C,
     ) -> Result<ViewportSnapshot, EditorDocumentError>
     where
         S: ShapingProvider,
         F: Fn(ImageSpan) -> Option<ImageIntrinsicSize>,
+        C: FnMut() -> bool,
     {
-        self.measure_visible_blocks_with_shaper_and_images_cancelable(
+        self.measure_window(
             layout,
             viewport,
-            shaper,
-            image_resolver,
-            &mut || false,
-        )
-    }
-
-    pub(super) fn measure_visible_blocks_with_shaper_and_images_cancelable<S, F, C>(
-        &mut self,
-        layout: &mut ViewportLayout,
-        viewport: ViewportSpan,
-        shaper: &S,
-        image_resolver: &F,
-        should_cancel: &mut C,
-    ) -> Result<ViewportSnapshot, EditorDocumentError>
-    where
-        S: ShapingProvider,
-        F: Fn(ImageSpan) -> Option<ImageIntrinsicSize>,
-        C: FnMut() -> bool,
-    {
-        layout
-            .set_backend(LayoutBackend::Shaped)
-            .map_err(EditorDocumentError::Viewport)?;
-        let mut range = layout
-            .visible_range(&self.markdown, viewport)
-            .map_err(EditorDocumentError::Viewport)?;
-        let config = layout.config().layout();
-        for _ in 0..8 {
-            let mut changed = false;
-            for index in range.start()..range.end() {
+            LayoutBackend::Shaped,
+            projection,
+            |ctx, index, config, transient| {
                 if should_cancel() {
                     return Err(EditorDocumentError::Cancelled);
                 }
-                let sizes = self.block_image_sizes(index, image_resolver)?;
-                let content_height =
-                    self.measured_table_aware_height(index, config, shaper, &sizes)?;
-                let height = self.block_box_height(index, content_height, config);
-                changed |= layout
-                    .set_block_height(index, height)
-                    .map_err(EditorDocumentError::Viewport)?;
-            }
-            let next = layout
-                .visible_range(&self.markdown, viewport)
-                .map_err(EditorDocumentError::Viewport)?;
-            if next == range || !changed {
-                break;
-            }
-            range = next;
-        }
-        layout
-            .snapshot(&self.markdown, range)
-            .map_err(EditorDocumentError::Viewport)
-    }
-
-    pub(super) fn measure_visible_blocks_with_selection_reveal_and_images<S, F, C>(
-        &mut self,
-        layout: &mut ViewportLayout,
-        viewport: ViewportSpan,
-        shaper: &S,
-        image_resolver: &F,
-        should_cancel: &mut C,
-    ) -> Result<ViewportSnapshot, EditorDocumentError>
-    where
-        S: ShapingProvider,
-        F: Fn(ImageSpan) -> Option<ImageIntrinsicSize>,
-        C: FnMut() -> bool,
-    {
-        layout
-            .set_backend(LayoutBackend::Shaped)
-            .map_err(EditorDocumentError::Viewport)?;
-        let mut range = layout
-            .visible_range(&self.markdown, viewport)
-            .map_err(EditorDocumentError::Viewport)?;
-        let config = layout.config().layout();
-        let reveal_block = self.selection_reveal_block_index();
-        for _ in 0..8 {
-            let mut changed = false;
-
-            // The focus block can sit above the visible window. Its revealed
-            // syntax may rewrap, so measure it first to keep every later block
-            // y-coordinate consistent with the retained scene.
-            if let Some(index) = reveal_block {
-                if should_cancel() {
-                    return Err(EditorDocumentError::Cancelled);
-                }
-                let sizes = self.block_image_sizes(index, image_resolver)?;
-                let block_layout = self.block_layout_for_visual_state_with_shaper_and_images(
-                    index, config, shaper, &sizes,
-                )?;
-                let height = self.block_box_height(index, block_layout.height(), config);
-                changed |= layout
-                    .set_block_height(index, height)
-                    .map_err(EditorDocumentError::Viewport)?;
-            }
-
-            for index in range.start()..range.end() {
-                if reveal_block == Some(index) {
-                    continue;
-                }
-                if should_cancel() {
-                    return Err(EditorDocumentError::Cancelled);
-                }
-                let sizes = self.block_image_sizes(index, image_resolver)?;
-                let content_height =
-                    self.measured_table_aware_height(index, config, shaper, &sizes)?;
-                let height = self.block_box_height(index, content_height, config);
-                changed |= layout
-                    .set_block_height(index, height)
-                    .map_err(EditorDocumentError::Viewport)?;
-            }
-            let next = layout
-                .visible_range(&self.markdown, viewport)
-                .map_err(EditorDocumentError::Viewport)?;
-            if next == range || !changed {
-                break;
-            }
-            range = next;
-        }
-        layout
-            .snapshot(&self.markdown, range)
-            .map_err(EditorDocumentError::Viewport)
-    }
-
-    pub(super) fn measure_visible_blocks_with_composition_and_images<S, F, C>(
-        &mut self,
-        layout: &mut ViewportLayout,
-        viewport: ViewportSpan,
-        shaper: &S,
-        image_resolver: &F,
-        should_cancel: &mut C,
-    ) -> Result<ViewportSnapshot, EditorDocumentError>
-    where
-        S: ShapingProvider,
-        F: Fn(ImageSpan) -> Option<ImageIntrinsicSize>,
-        C: FnMut() -> bool,
-    {
-        layout
-            .set_backend(LayoutBackend::Shaped)
-            .map_err(EditorDocumentError::Viewport)?;
-        let mut range = layout
-            .visible_range(&self.markdown, viewport)
-            .map_err(EditorDocumentError::Viewport)?;
-        let config = layout.config().layout();
-        let composition_span = self.composition_block_range();
-        for _ in 0..8 {
-            let mut changed = false;
-
-            // A transient block may be above the current scroll window. Its
-            // height still contributes to every later document-space y, so
-            // measure the affected span before measuring the visible window.
-            if let Some(span) = composition_span.as_ref() {
-                for index in span.clone() {
-                    if should_cancel() {
-                        return Err(EditorDocumentError::Cancelled);
-                    }
-                    let sizes = self.block_image_sizes(index, image_resolver)?;
-                    let content_height = self
+                let sizes = ctx.block_image_sizes(index, image_resolver)?;
+                if transient {
+                    Ok(ctx
                         .block_layout_for_visual_state_with_shaper_and_images(
                             index, config, shaper, &sizes,
                         )?
-                        .height();
-                    let height = self.block_box_height(index, content_height, config);
-                    changed |= layout
-                        .set_block_height(index, height)
-                        .map_err(EditorDocumentError::Viewport)?;
+                        .height())
+                } else {
+                    ctx.measured_table_aware_height(index, config, shaper, &sizes)
                 }
-            }
+            },
+        )
+    }
 
-            for index in range.start()..range.end() {
-                if composition_span
-                    .as_ref()
-                    .is_some_and(|span| span.contains(&index))
-                {
-                    continue;
-                }
-                if should_cancel() {
-                    return Err(EditorDocumentError::Cancelled);
-                }
-                let sizes = self.block_image_sizes(index, image_resolver)?;
-                let content_height =
-                    self.measured_table_aware_height(index, config, shaper, &sizes)?;
-                let height = self.block_box_height(index, content_height, config);
-                changed |= layout
-                    .set_block_height(index, height)
-                    .map_err(EditorDocumentError::Viewport)?;
+    fn measure_window(
+        &mut self,
+        layout: &mut ViewportLayout,
+        viewport: ViewportSpan,
+        backend: LayoutBackend,
+        projection: ViewportProjection,
+        mut content_height: impl FnMut(
+            &mut Self,
+            usize,
+            LayoutConfig,
+            bool,
+        ) -> Result<f32, EditorDocumentError>,
+    ) -> Result<ViewportSnapshot, EditorDocumentError> {
+        layout.set_backend(backend)?;
+        let mut range = layout.visible_range(&self.markdown, viewport)?;
+        let config = layout.config().layout();
+        let transient = match projection {
+            ViewportProjection::Canonical => 0..0,
+            ViewportProjection::SelectionReveal => self
+                .selection_reveal_block_index()
+                .map_or(0..0, |index| index..index + 1),
+            ViewportProjection::Composition => self.composition_block_range().unwrap_or_default(),
+        };
+        for _ in 0..8 {
+            let mut changed = false;
+            let mut measure = |index, projected| -> Result<bool, EditorDocumentError> {
+                let content = content_height(self, index, config, projected)?;
+                let height = self.block_box_height(index, content, config);
+                Ok(layout.set_block_height(index, height)?)
+            };
+            // Off-screen reveal or IME blocks still shift the visible origins.
+            // Measure them first, then visit each remaining visible block once.
+            for index in transient.clone() {
+                changed |= measure(index, true)?;
             }
-            let next = layout
-                .visible_range(&self.markdown, viewport)
-                .map_err(EditorDocumentError::Viewport)?;
+            for index in range.start()..range.end() {
+                if !transient.contains(&index) {
+                    changed |= measure(index, false)?;
+                }
+            }
+            let next = layout.visible_range(&self.markdown, viewport)?;
             if next == range || !changed {
                 break;
             }
             range = next;
         }
-        layout
-            .snapshot(&self.markdown, range)
-            .map_err(EditorDocumentError::Viewport)
+        Ok(layout.snapshot(&self.markdown, range)?)
     }
 
     pub(super) fn measure_caret_scroll_request_metrics(
