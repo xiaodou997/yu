@@ -947,10 +947,10 @@ final class StorageBridge {
     }
 
     func localImageAccess() throws -> LocalImageAccess {
-        let json = try copyBytesThrowing { output, capacity, written in
+        let json = try copyByteBuffer { output, capacity, written in
             yu_storage_session_copy_local_image_access(handle, output, capacity, written)
         }
-        return try JSONDecoder().decode(LocalImageAccess.self, from: Data(json.utf8))
+        return try JSONDecoder().decode(LocalImageAccess.self, from: Data(json))
     }
 
     /// Capture on the owner thread. Rust rejects preedit rather than changing it.
@@ -2132,10 +2132,10 @@ final class StorageBridge {
     }
 
     func copySelectionPayload(revision: UInt64) throws -> FragmentPayload {
-        let json = try copyBytesThrowing { output, capacity, written in
+        let json = try copyByteBuffer { output, capacity, written in
             yu_storage_session_copy_selection(handle, revision, UInt8(YU_STORAGE_CLIPBOARD_FRAGMENTS), output, capacity, written)
         }
-        return try JSONDecoder().decode(FragmentPayload.self, from: Data(json.utf8))
+        return try JSONDecoder().decode(FragmentPayload.self, from: Data(json))
     }
 
     func copySelectionFragments(revision: UInt64) throws -> [String] {
@@ -2510,19 +2510,21 @@ final class StorageBridge {
         guard status == StorageStatus.ok else { throw BridgeError.operation(status) }
     }
 
-    private func copyBytes(
-        _ operation: (
-            UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>?
-        ) -> Int32
-    ) -> String {
+    private typealias CopyBytesOperation = (
+        UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>?
+    ) -> Int32
+
+    private func copyBytes(_ operation: CopyBytesOperation) -> String {
         copyBytesIfAvailable(operation) ?? ""
     }
 
-    private func copyBytesThrowing(
-        _ operation: (
-            UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>?
-        ) -> Int32
-    ) throws -> String {
+    private func copyBytesThrowing(_ operation: CopyBytesOperation) throws -> String {
+        String(decoding: try copyByteBuffer(operation), as: UTF8.self)
+    }
+
+    // The slice retains Swift-owned storage, never an escaped FFI pointer.
+    // JSON can consume the bytes directly; text decoding remains a separate step.
+    private func copyByteBuffer(_ operation: CopyBytesOperation) throws -> ArraySlice<UInt8> {
         var required = 0
         let sizeStatus = operation(nil, 0, &required)
         guard sizeStatus == StorageStatus.ok else {
@@ -2537,14 +2539,10 @@ final class StorageBridge {
         guard copyStatus == StorageStatus.ok, written >= 0, written <= bytes.count else {
             throw BridgeError.operation(copyStatus)
         }
-        return String(decoding: bytes.prefix(written), as: UTF8.self)
+        return bytes.prefix(written)
     }
 
-    private func copyBytesIfAvailable(
-        _ operation: (
-            UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>?
-        ) -> Int32
-    ) -> String? {
+    private func copyBytesIfAvailable(_ operation: CopyBytesOperation) -> String? {
         try? copyBytesThrowing(operation)
     }
 }
