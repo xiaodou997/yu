@@ -19,19 +19,15 @@ pub struct TableColumnWidthRecord {
 }
 
 impl LayoutContext {
-    fn table_width_anchor_is_current(&self, delimiter: TextRange, columns: usize) -> bool {
-        let blocks = self.markdown.blocks();
-        blocks
-            .block_index_for_offset(delimiter.start())
-            .and_then(|index| blocks.get(index))
-            .and_then(|block| yu_markdown::native_table_for_block(&self.markdown, block))
-            .is_some_and(|table| {
-                table.column_count() == columns
-                    && table.width_anchor_source_range().is_some_and(|range| {
-                        range.start() as u64 == delimiter.start().get()
-                            && range.end() as u64 == delimiter.end().get()
-                    })
-            })
+    fn table_width_anchor_index(&self, delimiter: TextRange, columns: usize) -> Option<usize> {
+        let index = self.block_index_for_source(delimiter.start())?;
+        let block = self.markdown.blocks().get(index)?;
+        let table = yu_markdown::native_table_for_block(&self.markdown, block)
+            .filter(|table| table.column_count() == columns)?;
+        let range = table.width_anchor_source_range()?;
+        (range.start() as u64 == delimiter.start().get()
+            && range.end() as u64 == delimiter.end().get())
+        .then_some(index)
     }
 
     /// Export confirmed proportions only; active drag geometry is not persisted.
@@ -40,7 +36,8 @@ impl LayoutContext {
         self.table_widths
             .iter()
             .filter(|entry| {
-                self.table_width_anchor_is_current(entry.delimiter, entry.proportions.len())
+                self.table_width_anchor_index(entry.delimiter, entry.proportions.len())
+                    .is_some()
             })
             .map(|entry| TableColumnWidthRecord {
                 delimiter: entry.delimiter,
@@ -68,8 +65,9 @@ impl LayoutContext {
                 && sum.is_finite()
                 && (sum - 1.0).abs() <= 0.0001;
             let key = (record.delimiter.start().get(), record.delimiter.end().get());
-            let valid_table =
-                self.table_width_anchor_is_current(record.delimiter, record.proportions.len());
+            let valid_table = self
+                .table_width_anchor_index(record.delimiter, record.proportions.len())
+                .is_some();
             if !valid_numbers || !seen.insert(key) || !valid_table {
                 return Err(
                     LayoutError::Upstream("invalid saved table column widths".into()).into(),
@@ -95,11 +93,7 @@ impl LayoutContext {
             }
             changed.extend(previous.into_values().map(|entry| entry.delimiter));
             for delimiter in changed {
-                if let Some(index) = self
-                    .markdown
-                    .blocks()
-                    .block_index_for_offset(delimiter.start())
-                {
+                if let Some(index) = self.block_index_for_source(delimiter.start()) {
                     self.viewport.invalidate_block_measurement(index);
                 }
             }
@@ -334,22 +328,9 @@ impl EditorDocument {
             {
                 continue;
             }
-            let blocks = self.markdown.blocks();
-            let Some(index) = blocks.block_index_for_offset(entry.delimiter.start()) else {
-                continue;
-            };
-            let Some(table) = blocks
-                .get(index)
-                .and_then(|block| yu_markdown::native_table_for_block(&self.markdown, block))
-            else {
-                continue;
-            };
-            let valid = table.column_count() == entry.proportions.len()
-                && table.width_anchor_source_range().is_some_and(|range| {
-                    range.start() as u64 == entry.delimiter.start().get()
-                        && range.end() as u64 == entry.delimiter.end().get()
-                });
-            if valid {
+            if let Some(index) =
+                self.table_width_anchor_index(entry.delimiter, entry.proportions.len())
+            {
                 restored.push(entry.clone());
                 changed_blocks.push(index);
             }

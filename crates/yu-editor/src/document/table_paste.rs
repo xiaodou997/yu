@@ -31,13 +31,7 @@ impl EditorDocument {
                 .as_slice()
                 .iter()
                 .all(|selection| {
-                    self.block_index_for_offset(selection.ordered_range().start())
-                        .and_then(|index| self.presentation.markdown.blocks().get(index))
-                        .and_then(|block| {
-                            self.html_table_grid(block).or_else(|| {
-                                yu_markdown::table_for_block(&self.presentation.markdown, block)
-                            })
-                        })
+                    self.table_at_source(selection.ordered_range().start())
                         .is_none()
                 })
     }
@@ -91,17 +85,9 @@ impl EditorDocument {
             return Err(invalid());
         }
         let first = selections.as_slice()[0].ordered_range();
-        let block = self
-            .presentation
-            .markdown
-            .blocks()
-            .get(
-                self.block_index_for_offset(first.start())
-                    .ok_or_else(invalid)?,
-            )
-            .ok_or_else(invalid)?;
-        if self.html_table_grid(block).is_some() {
-            return self.html_table_grid_plan(block, columns, cells, false);
+        let block = self.block_at_source(first.start()).ok_or_else(invalid)?;
+        if let Some(target) = self.html_table_target(block) {
+            return self.html_table_grid_plan(target, columns, cells, false);
         }
         // Physical newlines cannot be inserted into a Markdown pipe-table cell.
         // Reject before mutation; the plain-text importer must encode line breaks.

@@ -16,6 +16,19 @@ pub(super) struct TableCellSelection {
 }
 
 impl EditorDocument {
+    // Editing tries Markdown when no editable HTML grid exists. Layout's
+    // native_table_for_block instead stops at any enclosing HTML region.
+    pub(super) fn table_at_source(
+        &self,
+        offset: ByteOffset,
+    ) -> Option<(yu_markdown::Block, yu_markdown::TableBlock)> {
+        let block = self.block_at_source(offset)?;
+        let table = self
+            .html_table_grid(block)
+            .or_else(|| yu_markdown::table_for_block(&self.markdown, block))?;
+        Some((block, table))
+    }
+
     pub(super) fn table_cell_selection(
         &self,
         anchor: ByteOffset,
@@ -24,14 +37,7 @@ impl EditorDocument {
         if self.source_mode() {
             return None;
         }
-        let block = self
-            .presentation
-            .markdown
-            .blocks()
-            .get(self.block_index_for_offset(anchor)?)?;
-        let table = self
-            .html_table_grid(block)
-            .or_else(|| yu_markdown::table_for_block(&self.presentation.markdown, block))?;
+        let (_, table) = self.table_at_source(anchor)?;
         let start = table.visible_cell_for_source(anchor.get() as usize)?;
         let end = table.visible_cell_for_source(focus.get() as usize)?;
         self.table_cell_selection_in_grid(&table, start, end)
@@ -137,16 +143,7 @@ impl EditorDocument {
             .ordered_range()
             .start();
         let invalid = || EditorDocumentError::Selection(SelectionError::InvalidRange);
-        let block = self
-            .presentation
-            .markdown
-            .blocks()
-            .get(self.block_index_for_offset(anchor).ok_or_else(invalid)?)
-            .ok_or_else(invalid)?;
-        let table = self
-            .html_table_grid(block)
-            .or_else(|| yu_markdown::table_for_block(&self.presentation.markdown, block))
-            .ok_or_else(invalid)?;
+        let (_, table) = self.table_at_source(anchor).ok_or_else(invalid)?;
         let addresses = ranges
             .iter()
             .map(|selection| {
@@ -160,19 +157,7 @@ impl EditorDocument {
         self.state.history.break_group();
         let result = self.delete_ranges(ranges, HistoryGroup::Deletion)?;
         if result.changed() {
-            let block = self
-                .presentation
-                .markdown
-                .blocks()
-                .get(
-                    self.block_index_for_offset(table_start)
-                        .ok_or_else(invalid)?,
-                )
-                .ok_or_else(invalid)?;
-            let table = self
-                .html_table_grid(block)
-                .or_else(|| yu_markdown::table_for_block(&self.presentation.markdown, block))
-                .ok_or_else(invalid)?;
+            let (_, table) = self.table_at_source(table_start).ok_or_else(invalid)?;
             let snapshot = self.snapshot();
             let ranges = addresses
                 .into_iter()
@@ -214,13 +199,8 @@ impl EditorDocument {
         let snapshot = self.snapshot();
         let anchor = plan.table_start.min(snapshot.len_bytes());
         let cell = self
-            .block_index_for_offset(anchor)
-            .and_then(|index| self.presentation.markdown.blocks().get(index))
-            .and_then(|block| {
-                self.html_table_grid(block)
-                    .or_else(|| yu_markdown::table_for_block(&self.presentation.markdown, block))
-            })
-            .and_then(|table| table.visible_cell(plan.target));
+            .table_at_source(anchor)
+            .and_then(|(_, table)| table.visible_cell(plan.target));
         let focus = cell.map_or(anchor, |cell| ByteOffset::new(cell.start() as u64));
         self.set_edit_selection(EditorSelection::cursor(
             &snapshot,
@@ -237,11 +217,7 @@ impl EditorDocument {
         if self.presentation.selections.is_multiple() {
             return None;
         }
-        let block = self
-            .presentation
-            .markdown
-            .blocks()
-            .get(self.block_index_for_offset(self.selection().focus())?)?;
+        let block = self.block_at_source(self.selection().focus())?;
         if self
             .markdown
             .html_regions()

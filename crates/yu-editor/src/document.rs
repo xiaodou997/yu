@@ -1275,10 +1275,7 @@ impl EditorDocument {
         if !text.contains('|') && !text.contains('\\') {
             return text;
         }
-        let Some(block) = self
-            .block_index_for_offset(range.start())
-            .and_then(|index| self.presentation.markdown.blocks().get(index))
-        else {
+        let Some(block) = self.block_at_source(range.start()) else {
             return text;
         };
         let Some(table) = yu_markdown::table_for_block(&self.presentation.markdown, block) else {
@@ -1433,10 +1430,7 @@ impl EditorDocument {
     ) -> Result<TextRange, EditorDocumentError> {
         use unicode_segmentation::UnicodeSegmentation;
         let markdown = &self.presentation.markdown;
-        let Some(block) = self
-            .block_index_for_offset(range.start())
-            .and_then(|index| markdown.blocks().get(index))
-        else {
+        let Some(block) = self.block_at_source(range.start()) else {
             return Ok(range);
         };
         if let Some(range) = self.html_table_grapheme_deletion(range, forward)? {
@@ -1783,11 +1777,7 @@ impl EditorDocument {
             return None;
         }
         let focus = self.selection().focus();
-        let block_index = self.block_index_for_offset(focus)?;
-        let block = self.presentation.markdown.blocks().get(block_index)?;
-        let table = self
-            .html_table_grid(block)
-            .or_else(|| yu_markdown::table_for_block(&self.presentation.markdown, block))?;
+        let (_, table) = self.table_at_source(focus)?;
         let offset = usize::try_from(focus.get()).ok()?;
         let current = table.visible_cell_for_source(offset)?;
         let (_, target) = if previous {
@@ -1802,11 +1792,7 @@ impl EditorDocument {
     /// Use the final physical row's container prefix (the delimiter for an empty
     /// table), so a list's opening marker is never duplicated on continuation.
     fn table_append_at_focus(&self) -> Option<(ByteOffset, String, ByteOffset)> {
-        let block = self
-            .presentation
-            .markdown
-            .blocks()
-            .get(self.block_index_for_offset(self.selection().focus())?)?;
+        let block = self.block_at_source(self.selection().focus())?;
         if self.source_mode() {
             return None;
         }
@@ -2118,7 +2104,7 @@ impl EditorDocument {
     {
         let focus = selection.focus();
         let anchor = selection.anchor();
-        let Some(block_index) = self.block_index_for_offset(focus) else {
+        let Some(block_index) = self.block_index_for_source(focus) else {
             return Ok(None);
         };
         let projection_bias = match selection.affinity() {
@@ -2190,7 +2176,7 @@ impl EditorDocument {
         if !selection.is_empty() {
             return true;
         }
-        let Some(block_index) = self.block_index_for_offset(selection.focus()) else {
+        let Some(block_index) = self.block_index_for_source(selection.focus()) else {
             return false;
         };
         let Some(block) = self.presentation.markdown.blocks().get(block_index) else {
@@ -4621,7 +4607,7 @@ outside
             assert_eq!(document.snapshot().as_str(), source);
             document.commit_composition("中文").expect("commit");
             let index = document
-                .block_index_for_offset(document.selection().focus())
+                .block_index_for_source(document.selection().focus())
                 .expect("committed block");
             let view = document
                 .visible_blocks_with_visual_state_and_shaper(

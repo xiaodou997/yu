@@ -34,9 +34,7 @@ impl EditorDocument {
         if self.source_mode() {
             return None;
         }
-        let block = self
-            .block_index_for_offset(at)
-            .and_then(|i| self.markdown.blocks().get(i))?;
+        let block = self.block_at_source(at)?;
         let model = self
             .markdown
             .html_regions()

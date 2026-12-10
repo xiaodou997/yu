@@ -73,8 +73,7 @@ impl EditorDocument {
             .first()
             .ok_or(EditorDocumentError::InvalidTablePaste)?;
         let block = self
-            .block_index_for_offset(first.ordered_range().start())
-            .and_then(|index| self.presentation.markdown.blocks().get(index))
+            .block_at_source(first.ordered_range().start())
             .ok_or(EditorDocumentError::InvalidTablePaste)?;
         let grid = self.html_table_grid(block);
         let markdown = &self.presentation.markdown;
@@ -231,10 +230,7 @@ impl EditorDocument {
                 .selections()
                 .as_slice()
                 .first()
-                .and_then(|selection| {
-                    self.block_index_for_offset(selection.ordered_range().start())
-                })
-                .and_then(|index| self.markdown.blocks().get(index))
+                .and_then(|selection| self.block_at_source(selection.ordered_range().start()))
                 .and_then(|block| self.html_table_grid(block))
                 .is_some();
         if html {

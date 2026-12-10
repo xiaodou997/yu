@@ -661,6 +661,10 @@ impl LayoutContext {
         self.markdown.blocks().block_index_for_offset(offset)
     }
 
+    pub(super) fn block_at_source(&self, offset: ByteOffset) -> Option<yu_markdown::Block> {
+        self.markdown.blocks().get(self.block_index_for_source(offset)?)
+    }
+
     /// Returns the parser block that can host the active composition without
     /// crossing a block boundary.  Composition layout is intentionally
     /// block-local: a marked-text replacement spanning multiple Markdown
@@ -1451,7 +1455,7 @@ impl LayoutContext {
             return 0.0;
         }
         let active_blank = self
-            .block_index_for_offset(
+            .block_index_for_source(
                 self.composition
                     .as_ref()
                     .map_or(self.selection().focus(), |composition| {
@@ -1732,7 +1736,7 @@ impl LayoutContext {
             .sync(&self.markdown)
             .map_err(EditorDocumentError::Viewport)?;
         let focus = self.selection().focus();
-        let Some(block_index) = self.block_index_for_offset(focus) else {
+        let Some(block_index) = self.block_index_for_source(focus) else {
             return Ok(self.empty_caret_scroll_request(viewport, margin));
         };
         let config = layout.config().layout();
@@ -1829,10 +1833,6 @@ impl LayoutContext {
             margin.min(viewport.height() / 2.0),
             false,
         )
-    }
-
-    pub(super) fn block_index_for_offset(&self, offset: ByteOffset) -> Option<usize> {
-        self.markdown.blocks().block_index_for_offset(offset)
     }
 
     pub(super) fn selection_projection_bias(&self) -> Bias {

@@ -7,16 +7,7 @@ impl EditorDocument {
         focus: ByteOffset,
     ) -> Result<Option<VisualText>, EditorDocumentError> {
         let markdown = &self.presentation.markdown;
-        let Some(block) = self
-            .block_index_for_offset(focus)
-            .and_then(|index| markdown.blocks().get(index))
-        else {
-            return Ok(None);
-        };
-        let Some(table) = self
-            .html_table_grid(block)
-            .or_else(|| yu_markdown::table_for_block(markdown, block))
-        else {
+        let Some((block, table)) = self.table_at_source(focus) else {
             return Ok(None);
         };
         let Some(cell) = table

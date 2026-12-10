@@ -1,8 +1,15 @@
 //! HTML structural edits replace only owned tags; never serialize a GFM grid.
 use super::table_edit::TableEditPlan;
 use super::*;
-use yu_markdown::html::HtmlNodeKind;
+use yu_markdown::html::{HtmlBlockModel, HtmlNodeKind, HtmlTable};
 use yu_markdown::{Block, TableBlock, TableCellAddress};
+
+// Keep the validated grid paired with its source model for this edit only.
+pub(super) struct HtmlTableTarget<'a> {
+    model: &'a HtmlBlockModel,
+    owner: usize,
+    grid: TableBlock,
+}
 
 struct HtmlParagraphJoin {
     closing: TextRange,
@@ -18,25 +25,18 @@ impl EditorDocument {
         let Some(columns) = selections.table_columns() else {
             return Ok(None);
         };
-        if self.table_target_is_html() != Some(true) {
+        let Some((model, _, table)) = selections
+            .as_slice()
+            .first()
+            .and_then(|first| self.block_at_source(first.ordered_range().start()))
+            .and_then(|block| self.html_table_parts(block))
+        else {
+            return Ok(None);
+        };
+        if TableBlock::from_html(&table).is_none() {
             return Ok(None);
         }
         let invalid = || EditorDocumentError::InvalidTablePaste;
-        let first = selections.as_slice()[0].ordered_range().start();
-        let block = self
-            .block_index_for_offset(first)
-            .and_then(|i| self.markdown.blocks().get(i))
-            .ok_or_else(invalid)?;
-        let index = self.markdown.html_regions();
-        let model = index
-            .region_for(block.range())
-            .and_then(|r| r.model.as_ref().ok())
-            .ok_or_else(invalid)?;
-        let owner = index
-            .partition_for(block.range())
-            .and_then(|p| p.content.owner)
-            .ok_or_else(invalid)?;
-        let table = model.native_table(owner).map_err(|_| invalid())?;
         let cells: std::collections::HashMap<_, _> = table
             .rows
             .iter()
@@ -158,14 +158,15 @@ impl EditorDocument {
         }
         let selection = self.selections();
         let first = selection.as_slice()[0].ordered_range().start();
-        let block = self
-            .block_index_for_offset(first)
-            .and_then(|i| self.markdown.blocks().get(i))
-            .ok_or_else(invalid)?;
-        if self.html_table_grid(block).is_none() {
+        let block = self.block_at_source(first).ok_or_else(invalid)?;
+        let Some(HtmlTableTarget {
+            model: target_model,
+            owner,
+            grid: target,
+        }) = self.html_table_target(block)
+        else {
             return self.markdown_table_source_plan(block, text, table.rows.len(), table.columns);
-        }
-        let target = self.html_table_grid(block).ok_or_else(invalid)?;
+        };
         // HTML follows the same selection contract as Markdown promotion:
         // arbitrary multicaret ranges are not inferred to be a rectangle.
         if selection.is_multiple() && selection.table_columns().is_none() {
@@ -180,15 +181,6 @@ impl EditorDocument {
         }) {
             return Err(invalid());
         }
-        let target_index = self.markdown.html_regions();
-        let target_model = target_index
-            .region_for(block.range())
-            .and_then(|r| r.model.as_ref().ok())
-            .ok_or_else(invalid)?;
-        let owner = target_index
-            .partition_for(block.range())
-            .and_then(|p| p.content.owner)
-            .ok_or_else(invalid)?;
         // Selecting all cells does not select the row-group tags themselves.
         // Keep even empty groups. Bare grids retain their existing whole-grid
         // replacement behavior; grouped grids always use the overlay plan.
@@ -396,9 +388,7 @@ impl EditorDocument {
             .first()?
             .ordered_range()
             .start();
-        let block = self
-            .block_index_for_offset(first)
-            .and_then(|i| self.markdown.blocks().get(i))?;
+        let block = self.block_at_source(first)?;
         if self.html_table_grid(block).is_some() {
             Some(true)
         } else {
@@ -465,25 +455,36 @@ impl EditorDocument {
             return self.paste_fragments(vec![source.into()]);
         }
         let first = self.selections().as_slice()[0].ordered_range().start();
-        let block = self
-            .block_index_for_offset(first)
-            .and_then(|i| self.markdown.blocks().get(i))
+        let target = self
+            .block_at_source(first)
+            .and_then(|block| self.html_table_target(block))
             .ok_or(EditorDocumentError::InvalidTablePaste)?;
-        if self.html_table_grid(block).is_none() {
-            return Err(EditorDocumentError::InvalidTablePaste);
-        }
-        let plan = self.html_table_grid_plan(block, columns, &cells, true)?;
+        let plan = self.html_table_grid_plan(target, columns, &cells, true)?;
         self.apply_table_grid_plan(plan)
     }
 
-    pub(super) fn html_table_grid(&self, block: Block) -> Option<TableBlock> {
+    fn html_table_parts(&self, block: Block) -> Option<(&HtmlBlockModel, usize, HtmlTable)> {
         if self.source_mode() {
             return None;
         }
         let index = self.markdown.html_regions();
         let model = index.region_for(block.range())?.model.as_ref().ok()?;
         let owner = index.partition_for(block.range())?.content.owner?;
-        TableBlock::from_html(&model.native_table(owner).ok()?)
+        Some((model, owner, model.native_table(owner).ok()?))
+    }
+
+    pub(super) fn html_table_target(&self, block: Block) -> Option<HtmlTableTarget<'_>> {
+        let (model, owner, table) = self.html_table_parts(block)?;
+        let grid = TableBlock::from_html(&table)?;
+        Some(HtmlTableTarget { model, owner, grid })
+    }
+
+    pub(super) fn html_table_grid(&self, block: Block) -> Option<TableBlock> {
+        Some(self.html_table_target(block)?.grid)
+    }
+
+    pub(super) fn html_table_model_at(&self, offset: ByteOffset) -> Option<&HtmlBlockModel> {
+        Some(self.html_table_target(self.block_at_source(offset)?)?.model)
     }
 
     pub(super) fn html_table_cell_input(&self, range: TextRange, text: &str) -> Option<String> {
@@ -511,14 +512,7 @@ impl EditorDocument {
         edit: crate::TableEdit,
     ) -> Option<TableEditPlan> {
         use crate::TableEdit::*;
-        if self.source_mode() {
-            return None;
-        }
-        let index = self.markdown.html_regions();
-        let model = index.region_for(block.range())?.model.as_ref().ok()?;
-        let table = model
-            .native_table(index.partition_for(block.range())?.content.owner?)
-            .ok()?;
+        let (model, table_owner, table) = self.html_table_parts(block)?;
         let grid = TableBlock::from_html(&table)?;
         let current = grid.visible_cell_for_source(self.selection().focus().get() as usize)?;
         let owner = grid.html_cell_owner(current)?;
@@ -544,11 +538,7 @@ impl EditorDocument {
             DeleteRow => {
                 plan.edits.extend(
                     model
-                        .delete_row_edits(
-                            source,
-                            index.partition_for(block.range())?.content.owner?,
-                            current.row(),
-                        )
+                        .delete_row_edits(source, table_owner, current.row())
                         .ok()?
                         .into_iter()
                         .map(|(range, text)| yu_text::Edit::new(range, text)),
@@ -562,12 +552,7 @@ impl EditorDocument {
                 let before = edit == InsertRowBefore;
                 plan.edits.extend(
                     model
-                        .insert_row_edits(
-                            source,
-                            index.partition_for(block.range())?.content.owner?,
-                            current.row(),
-                            before,
-                        )
+                        .insert_row_edits(source, table_owner, current.row(), before)
                         .ok()?
                         .into_iter()
                         .map(|(range, text)| yu_text::Edit::new(range, text)),
@@ -579,12 +564,7 @@ impl EditorDocument {
                 let column = current.column() + usize::from(edit == InsertColumnAfter);
                 plan.edits.extend(
                     model
-                        .column_edits(
-                            source,
-                            index.partition_for(block.range())?.content.owner?,
-                            column,
-                            edit != DeleteColumn,
-                        )
+                        .column_edits(source, table_owner, column, edit != DeleteColumn)
                         .ok()?
                         .into_iter()
                         .map(|(range, text)| yu_text::Edit::new(range, text)),
@@ -605,12 +585,7 @@ impl EditorDocument {
                 };
                 plan.edits.extend(
                     model
-                        .align_column_edits(
-                            source,
-                            index.partition_for(block.range())?.content.owner?,
-                            current.column(),
-                            alignment,
-                        )
+                        .align_column_edits(source, table_owner, current.column(), alignment)
                         .ok()?
                         .into_iter()
                         .map(|(range, text)| yu_text::Edit::new(range, text)),
@@ -624,7 +599,7 @@ impl EditorDocument {
 impl EditorDocument {
     pub(super) fn html_table_grid_plan(
         &self,
-        block: Block,
+        target: HtmlTableTarget<'_>,
         columns: usize,
         cells: &[Arc<str>],
         html_source: bool,
@@ -636,19 +611,7 @@ impl EditorDocument {
         if self.source_mode() {
             return Err(invalid());
         }
-        let index = self.markdown.html_regions();
-        let model = index
-            .region_for(block.range())
-            .ok_or_else(invalid)?
-            .model
-            .as_ref()
-            .map_err(|_| invalid())?;
-        let owner = index
-            .partition_for(block.range())
-            .and_then(|p| p.content.owner)
-            .ok_or_else(invalid)?;
-        let table = model.native_table(owner).map_err(|_| invalid())?;
-        let grid = TableBlock::from_html(&table).ok_or_else(invalid)?;
+        let HtmlTableTarget { model, owner, grid } = target;
         let selections = &self.presentation.selections;
         let first = selections.as_slice()[0].ordered_range();
         let start = grid
@@ -745,10 +708,7 @@ impl EditorDocument {
     ) -> Result<Option<TextRange>, EditorDocumentError> {
         use unicode_segmentation::UnicodeSegmentation;
         let from = if forward { range.start() } else { range.end() };
-        let Some(block) = self
-            .block_index_for_offset(from)
-            .and_then(|i| self.markdown.blocks().get(i))
-        else {
+        let Some(block) = self.block_at_source(from) else {
             return Ok(None);
         };
         let Some(grid) = self.html_table_grid(block) else {
@@ -982,12 +942,7 @@ impl EditorDocument {
     }
 
     fn html_paragraph_join(&self, range: TextRange) -> Option<HtmlParagraphJoin> {
-        let block = self
-            .block_index_for_offset(range.start())
-            .and_then(|i| self.markdown.blocks().get(i))?;
-        self.html_table_grid(block)?;
-        let index = self.markdown.html_regions();
-        let model = index.region_for(block.range())?.model.as_ref().ok()?;
+        let model = self.html_table_model_at(range.start())?;
         for parts in model.cell_partitions.values() {
             for pair in parts.windows(2) {
                 let (Some(left), Some(right)) = (pair[0].content.owner, pair[1].content.owner)
@@ -1051,14 +1006,10 @@ impl EditorDocument {
         closings: &[(TextRange, String)],
         merge_boundary: bool,
     ) -> Option<(String, usize)> {
-        let block = self
-            .block_index_for_offset(range.start())
-            .and_then(|i| self.markdown.blocks().get(i))?;
-        let grid = self.html_table_grid(block)?;
+        let block = self.block_at_source(range.start())?;
+        let HtmlTableTarget { grid, model, .. } = self.html_table_target(block)?;
         grid.visible_cell_for_source(range.start().get() as usize)?;
         grid.visible_cell_for_source(range.end().get() as usize)?;
-        let index = self.markdown.html_regions();
-        let model = index.region_for(block.range())?.model.as_ref().ok()?;
         let source = self.markdown.source().as_str();
         let whole_leaves: Vec<_> = model
             .inline_math_spans()

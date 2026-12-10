@@ -330,12 +330,7 @@ impl EditorDocument {
     }
 
     fn html_list_split_markup(&self, caret: ByteOffset) -> Option<String> {
-        let block = self
-            .block_index_for_offset(caret)
-            .and_then(|i| self.markdown.blocks().get(i))?;
-        self.html_table_grid(block)?;
-        let index = self.markdown.html_regions();
-        let model = index.region_for(block.range())?.model.as_ref().ok()?;
+        let model = self.html_table_model_at(caret)?;
         let nodes = &model.fragment.nodes;
         let (item_id, item_open, item_close) = nodes
             .iter()
@@ -703,16 +698,7 @@ impl EditorDocument {
         require_empty: bool,
     ) -> Option<(TextRange, String, usize)> {
         let model = if require_empty {
-            let block = self
-                .block_index_for_offset(caret)
-                .and_then(|i| self.markdown.blocks().get(i))?;
-            self.html_table_grid(block)?;
-            self.markdown
-                .html_regions()
-                .region_for(block.range())?
-                .model
-                .as_ref()
-                .ok()?
+            self.html_table_model_at(caret)?
         } else {
             self.native_list_model(caret)?
         };
@@ -896,20 +882,7 @@ impl EditorDocument {
             return false;
         }
         let caret = self.selection().focus();
-        let Some(block) = self
-            .block_index_for_offset(caret)
-            .and_then(|i| self.markdown.blocks().get(i))
-        else {
-            return false;
-        };
-        if self.html_table_grid(block).is_none() {
-            return false;
-        }
-        let index = self.markdown.html_regions();
-        let Some(model) = index
-            .region_for(block.range())
-            .and_then(|region| region.model.as_ref().ok())
-        else {
+        let Some(model) = self.html_table_model_at(caret) else {
             return false;
         };
         let Some((open, close)) = model
