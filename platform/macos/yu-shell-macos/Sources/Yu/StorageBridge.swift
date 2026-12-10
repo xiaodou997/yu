@@ -2342,45 +2342,17 @@ final class StorageBridge {
     /// Swift.
     func importHTML(_ html: String) throws -> String? {
         let input = Array(html.utf8)
-        var required = 0
-        let queryStatus = input.withUnsafeBufferPointer { buffer in
-            yu_storage_import_html_fragment(
-                buffer.baseAddress,
-                buffer.count,
-                nil,
-                0,
-                &required
-            )
-        }
-        if queryStatus == StorageStatus.htmlImportRejected {
-            return nil
-        }
-        guard queryStatus == StorageStatus.ok else {
-            throw BridgeError.operation(queryStatus)
-        }
-
-        var bytes = Array(repeating: UInt8(0), count: required)
-        var written = 0
-        let copyStatus = bytes.withUnsafeMutableBufferPointer { buffer in
-            input.withUnsafeBufferPointer { inputBuffer in
-                yu_storage_import_html_fragment(
-                    inputBuffer.baseAddress,
-                    inputBuffer.count,
-                    buffer.baseAddress,
-                    buffer.count,
-                    &written
-                )
+        do {
+            return try input.withUnsafeBufferPointer { buffer in
+                try copyBytesThrowing { output, capacity, written in
+                    yu_storage_import_html_fragment(
+                        buffer.baseAddress, buffer.count, output, capacity, written
+                    )
+                }
             }
-        }
-        if copyStatus == StorageStatus.htmlImportRejected {
+        } catch BridgeError.operation(let status) where status == StorageStatus.htmlImportRejected {
             return nil
         }
-        guard copyStatus == StorageStatus.ok,
-              written >= 0,
-              written <= bytes.count else {
-            throw BridgeError.operation(copyStatus)
-        }
-        return String(decoding: bytes.prefix(written), as: UTF8.self)
     }
 
     func saveAs(_ url: URL, replaceExisting: Bool, stagingDirectory: URL? = nil) throws {
