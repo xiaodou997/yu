@@ -1727,11 +1727,9 @@ final class StorageBridge {
         guard status == StorageStatus.ok else { throw BridgeError.operation(status) }
         guard length > 0 else { return nil }
         guard length <= 4096 else { throw BridgeError.operation(StorageStatus.invalidSelection) }
-        var bytes = [UInt8](repeating: 0, count: length)
-        let copied = bytes.withUnsafeMutableBufferPointer {
-            yu_storage_session_copy_search_selection(handle, expectedRevision, $0.baseAddress, $0.count, &length)
+        let bytes = try Self.copyByteBuffer(expectedLength: length) { output, capacity, written in
+            yu_storage_session_copy_search_selection(handle, expectedRevision, output, capacity, written)
         }
-        guard copied == StorageStatus.ok, length == bytes.count else { throw BridgeError.operation(copied) }
         return String(decoding: bytes, as: UTF8.self)
     }
 
@@ -2479,12 +2477,12 @@ final class StorageBridge {
     }
 
     // The slice retains Swift-owned storage, never an escaped FFI pointer.
-    // Recovery paths must reject empty results in both phases, before URL creation.
+    // A premeasured length skips discovery and must match the fill exactly.
     private static func copyByteBuffer(
-        allowEmpty: Bool = true, _ operation: CopyBytesOperation
+        allowEmpty: Bool = true, expectedLength: Int? = nil, _ operation: CopyBytesOperation
     ) throws -> ArraySlice<UInt8> {
-        var required = 0
-        let sizeStatus = operation(nil, 0, &required)
+        var required = expectedLength ?? 0
+        let sizeStatus = expectedLength == nil ? operation(nil, 0, &required) : StorageStatus.ok
         guard sizeStatus == StorageStatus.ok, allowEmpty || required > 0 else {
             throw BridgeError.operation(sizeStatus)
         }
@@ -2495,6 +2493,7 @@ final class StorageBridge {
             operation(buffer.baseAddress, buffer.count, &written)
         }
         guard copyStatus == StorageStatus.ok, written >= 0, written <= bytes.count,
+              expectedLength == nil || written == required,
               allowEmpty || written > 0 else {
             throw BridgeError.operation(copyStatus)
         }
