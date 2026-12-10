@@ -1575,12 +1575,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
 
     @objc func copy(_ sender: Any?) {
         do {
-            try finishCompositionForClipboard()
-            let revision = bridge.revision
-            let text = bridge.copySelection()
-            guard !text.isEmpty || bridge.tableSelectionColumns > 0 else { return }
-            let html = try bridge.copySelectionHTML(revision: revision)
-            try publishSourceToPasteboard(text, html: html)
+            try copySourceToPasteboard(.general)
         } catch {
             onError?(error)
         }
@@ -1600,12 +1595,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
     /// The private-board check uses this same production operation.
     @discardableResult
     private func cutToPasteboard(_ pasteboard: NSPasteboard) throws -> Bool {
-        try finishCompositionForClipboard()
-        let revision = bridge.revision
-        let selected = bridge.copySelection()
-        guard !selected.isEmpty || bridge.tableSelectionColumns > 0 else { return false }
-        let html = try bridge.copySelectionHTML(revision: revision)
-        try publishSourceToPasteboard(selected, html: html, to: pasteboard)
+        guard try copySourceToPasteboard(pasteboard) else { return false }
         guard bridge.commandAvailable(Command.deleteSelections) else { return false }
         apply(try bridge.executeCommand(Command.deleteSelections))
         synchronizeProjection()
@@ -1718,23 +1708,16 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
             || pasteboard.string(forType: .yuHTML) != nil
     }
 
-    /// Headless self-check hook for the native pasteboard adapter. Production
-    /// paste still uses `NSPasteboard.general`; this overload only lets the
-    /// command-line check exercise the same priority/fallback logic on a
-    /// private pasteboard.
+    /// Exercise the shared Markdown/HTML priority on a private pasteboard.
+    /// This query does not dispatch native fragments, TSV or image imports.
     func sourceFromPasteboardForSelfCheck(_ pasteboard: NSPasteboard) throws -> String? {
-        try sourceFromPasteboard(pasteboard)
+        try richSourceFromPasteboard(pasteboard) ?? pasteboard.string(forType: .string)
     }
 
     /// Runs the production copy payload against a private pasteboard so the
     /// workflow smoke test never changes the user's global clipboard.
     func copyToPasteboardForSelfCheck(_ pasteboard: NSPasteboard) throws {
-        try finishCompositionForClipboard()
-        let revision = bridge.revision
-        let text = bridge.copySelection()
-        guard !text.isEmpty || bridge.tableSelectionColumns > 0 else { return }
-        let html = try bridge.copySelectionHTML(revision: revision)
-        try publishSourceToPasteboard(text, html: html, to: pasteboard)
+        try copySourceToPasteboard(pasteboard)
     }
 
     /// Runs the production paste transaction against a private pasteboard.
@@ -2233,11 +2216,15 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         synchronizeProjection()
     }
 
-    private func publishSourceToPasteboard(
-        _ source: String,
-        html: String,
-        to pasteboard: NSPasteboard = .general
-    ) throws {
+    /// Collect every representation before changing the pasteboard. A selected
+    /// empty table cell still counts as a source selection.
+    @discardableResult
+    private func copySourceToPasteboard(_ pasteboard: NSPasteboard) throws -> Bool {
+        try finishCompositionForClipboard()
+        let revision = bridge.revision
+        let source = bridge.copySelection()
+        guard !source.isEmpty || bridge.tableSelectionColumns > 0 else { return false }
+        let html = try bridge.copySelectionHTML(revision: revision)
         let markdown = try bridge.copySelectionMarkdown(revision: bridge.revision)
         let fragments = try bridge.copySelectionPayload(revision: bridge.revision)
         let payload = try JSONEncoder().encode(SourceFragments(version: 2, fragments: fragments.fragments, columns: bridge.tableSelectionColumns, format: fragments.format, tableSource: fragments.tableSource))
@@ -2251,6 +2238,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
               pasteboard.setString(html, forType: .yuHTML) else {
             throw BridgeError.clipboard
         }
+        return true
     }
 
     private struct SourceFragments: Codable {
@@ -2276,12 +2264,8 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
             apply(try bridge.pasteFragments(payload.fragments, columns: columns, format: payload.format))
             return true
         }
-        if let markdown = pasteboard.string(forType: .yuMarkdown) {
-            apply(try bridge.pasteFragments([markdown]))
-            return true
-        }
-        if let html = pasteboard.string(forType: .yuHTML), let imported = try bridge.importHTML(html) {
-            apply(try bridge.pasteFragments([imported]))
+        if let source = try richSourceFromPasteboard(pasteboard) {
+            apply(try bridge.pasteFragments([source]))
             return true
         }
         if let tabular = pasteboard.string(forType: .tabularText) {
@@ -2293,24 +2277,10 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         return true
     }
 
-    /// 粘贴时按「信息量从多到少」取剪贴板上的一种表示。
-    ///
-    /// 顺序是 **canonical Markdown > HTML > 纯文本**。
-    ///
-    /// **HTML 必须排在纯文本前面**，这一条 S7 第七刀 c 的 G 节验收之前反着：
-    /// 原来是 Markdown > 纯文本 > HTML。而**任何真实的剪贴板都带纯文本**
-    /// ——浏览器、邮件、文档编辑器无一例外——于是 `importHTML` 这条路在生产里
-    /// **一次都没有被走到过**。整个 HTML 导入策略（连同它的白名单、它的用例、
-    /// 它的 fixture）都在为一条不可达的分支服务，而没有任何断言看得出来：
-    /// self-check 的每一条都是自己往私有剪贴板上摆格式，摆的组合恰好都没有
-    /// 「纯文本与可用 HTML 同时在」这一种。
-    ///
-    /// 纯文本按定义是同一份内容**丢掉结构之后**的样子。两者都在时取纯文本，
-    /// 等于每次都主动选那份更少的。
-    ///
-    /// 回退没有变，只是现在真的会走到：`importHTML` 在策略拒绝时返回 `nil`
-    /// （不是抛错），于是接不住的 HTML 仍然落回纯文本。
-    private func sourceFromPasteboard(_ pasteboard: NSPasteboard = .general) throws -> String? {
+    /// 规范 Markdown 优先于 HTML，HTML 优先于纯文本（S7 第七刀 c）。
+    /// 策略拒绝返回 nil，其他导入错误继续抛出；调用方决定 TSV/纯文本回退。
+    /// 生产粘贴和私有剪贴板自检共用这一段格式优先级。
+    private func richSourceFromPasteboard(_ pasteboard: NSPasteboard) throws -> String? {
         if let markdown = pasteboard.string(forType: .yuMarkdown) {
             return markdown
         }
@@ -2319,7 +2289,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         {
             return imported
         }
-        return pasteboard.string(forType: .string)
+        return nil
     }
 
     private func apply(_ result: NativeCommandResult) {
