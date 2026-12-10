@@ -838,6 +838,11 @@ fn parse_incremental_semantic(
         suffix_start,
         suffix_delta,
     );
+    // A materialized empty HTML index proves that neither reused slice can
+    // contain an HTML block (even malformed HTML blocks have region entries).
+    // Check only the newly scanned records before moving them into the splice.
+    let no_html_blocks = previous.html.get().is_some_and(|index| index.regions.is_empty())
+        && middle.iter().all(|record| record.block.kind() != BlockKind::HtmlBlock);
     let blocks = BlockSequence::assemble(
         (&previous.blocks, 0..reparse_index),
         middle,
@@ -847,7 +852,7 @@ fn parse_incremental_semantic(
             suffix_delta,
         ),
     );
-    let document = MarkdownDocument {
+    let mut document = MarkdownDocument {
         revision: snapshot.revision(),
         source_len: snapshot.len_bytes(),
         source: snapshot.clone(),
@@ -863,6 +868,11 @@ fn parse_incremental_semantic(
         tree,
         reparsed_bytes,
     };
+    if no_html_blocks {
+        document.html = std::sync::OnceLock::from(std::sync::Arc::new(
+            html::HtmlIndex::without_html_blocks(&document),
+        ));
+    }
     let reparsed_range = TextRange::new(new_start, scanned_end)
         .expect("the scanner cannot finish before its reparse boundary");
 
@@ -2504,6 +2514,50 @@ mod tests {
         assert_eq!(incremental.document(), &parse(applied.result_snapshot()));
         assert_eq!(incremental.reused_prefix_blocks(), previous.blocks().len());
         assert!(incremental.reparsed_range().is_empty());
+    }
+
+    #[test]
+    fn incremental_empty_html_index_uses_only_verified_block_splices() {
+        let source = "# Heading\n\nbefore\n\nbody\n\nafter\n";
+        for replacement in ["body羽", "<div><p>body</p></div>"] {
+            let mut buffer = TextBuffer::new(source);
+            let previous = parse(&buffer.snapshot());
+            assert!(previous.html_regions().regions.is_empty());
+            let old_identity = previous.projected_structure_identity().expect("old projection");
+            let start = source.find("body").expect("fixture") as u64;
+            let range = TextRange::new(ByteOffset::new(start), ByteOffset::new(start + 4))
+                .expect("ordered range");
+            let applied = buffer
+                .apply(&Transaction::new(
+                    buffer.revision(),
+                    [Edit::new(range, replacement)],
+                ))
+                .expect("edit");
+            let snapshot = applied.result_snapshot();
+            let incremental = parse_incremental(&previous, snapshot, applied.change_set())
+                .expect("incremental");
+            let next = incremental.document();
+            let full = parse(snapshot);
+            assert!(incremental.reused_prefix_blocks() > 0);
+            if replacement.starts_with('<') {
+                assert!(next.html.get().is_none(), "new HTML requires normal discovery");
+                assert!(!next.html_regions().regions.is_empty());
+            } else {
+                assert!(next.html.get().is_some(), "verified empty index already built");
+                assert!(next.html_regions().regions.is_empty());
+                assert_eq!(
+                    retained_snapshot_stats(std::slice::from_ref(snapshot))
+                        .materialized_buffers(),
+                    0
+                );
+            }
+            assert_eq!(next.html_regions().revision, next.revision());
+            assert_eq!(next.html_regions(), full.html_regions());
+            assert_eq!(next.semantic_html_regions(), full.semantic_html_regions());
+            assert!(!old_identity.ptr_eq(
+                &next.projected_structure_identity().expect("new projection")
+            ));
+        }
     }
 
     #[test]

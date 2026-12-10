@@ -161,25 +161,28 @@ pub struct HtmlIndex {
 }
 
 impl HtmlIndex {
-    pub(crate) fn from_document(document: &MarkdownDocument) -> Self {
-        if !document
-            .blocks
-            .iter()
-            .any(|block| block.kind() == BlockKind::HtmlBlock)
-        {
-            return Self {
-                revision: document.revision(),
-                regions: Vec::new(),
-                disclosure_fingerprint: 0,
-                projected_blocks: document.blocks.clone(),
-                presentation: document.presentation.clone(),
-            };
+    /// Caller has proved that the canonical block sequence has no HTML blocks.
+    pub(crate) fn without_html_blocks(document: &MarkdownDocument) -> Self {
+        Self {
+            revision: document.revision(),
+            regions: Vec::new(),
+            disclosure_fingerprint: 0,
+            projected_blocks: document.blocks.clone(),
+            presentation: document.presentation.clone(),
         }
-        let source = document.source().as_str();
-        let regions: Vec<HtmlRegion> = document
+    }
+
+    pub(crate) fn from_document(document: &MarkdownDocument) -> Self {
+        let mut html_blocks = document
             .blocks
             .iter()
             .filter(|block| block.kind() == BlockKind::HtmlBlock)
+            .peekable();
+        if html_blocks.peek().is_none() {
+            return Self::without_html_blocks(document);
+        }
+        let source = document.source().as_str();
+        let regions: Vec<HtmlRegion> = html_blocks
             .map(|block| {
                 let range = block.range();
                 let model = (|| {
