@@ -2531,62 +2531,80 @@ fn write_accessibility_nodes_v2(
     YU_STORAGE_OK
 }
 
-/// 一次两遍协议的两个去处：定长条目一段，UTF-8 文本一段。
+/// 一次两遍协议的输出：定长条目、UTF-8 文本，以及大纲可选的样式。
 ///
 /// **它们必须出自同一次计算**——条目里的 `*_utf8_offset` 指进的正是这一次
 /// 拷出来的那段文本。分成两个入口就有了两个可以对不上的答案（面板上那一行
 /// 会显示成别人的字，不报错），所以两个缓冲区在一次调用里一起交出去。
-struct PanelOutput<T> {
+struct PanelOutput<'a, T> {
     items: *mut T,
     item_capacity: usize,
     item_count: *mut usize,
     text: *mut u8,
     text_capacity: usize,
     text_length: *mut usize,
+    styles: Option<PanelStyleOutput<'a>>,
 }
 
-impl<T> PanelOutput<T> {
-    /// 只问长度的那一遍：两个指针都是 null、两个容量都是 0。
-    const fn is_measuring(&self) -> bool {
-        self.items.is_null() && self.text.is_null()
-    }
+struct PanelStyleOutput<'a> {
+    runs: &'a [YuStorageOutlineStyleRun],
+    output: *mut YuStorageOutlineStyleRun,
+    capacity: usize,
+    count: *mut usize,
 }
 
-/// 两遍协议：两个指针都传 null（容量都为 0）时只回报两个长度。
-///
-/// 与 `write_accessibility_nodes_v2` 同一个协议，多了一段文本。先把条目全部
-/// 转完再拷——转到一半失败就拷了半份出去，那是「静默地做错事」；调用方在这
-/// 一层已经拿到 `Vec` 与 `String`，所以拷贝本身不会失败。
-fn write_panel_rows<T: Copy>(rows: &[T], text: &str, output: &PanelOutput<T>) -> i32 {
-    if output.item_count.is_null() || output.text_length.is_null() {
+/// All count pointers must be valid before publishing any count. All payload
+/// pointers and capacities must be validated before copying any payload.
+/// Only the optional style buffer may be null on fill when it has no runs.
+fn write_panel_rows<T: Copy>(rows: &[T], text: &str, output: &PanelOutput<'_, T>) -> i32 {
+    let styles = output.styles.as_ref();
+    if output.item_count.is_null()
+        || output.text_length.is_null()
+        || styles.is_some_and(|style| style.count.is_null())
+    {
         return YU_STORAGE_NULL_POINTER;
     }
-    // SAFETY: both are caller-owned output pointers checked above.
+    // SAFETY: all count pointers are caller-owned writable outputs checked above.
     unsafe {
+        if let Some(style) = styles {
+            *style.count = style.runs.len();
+        }
         *output.item_count = rows.len();
         *output.text_length = text.len();
     }
-    if output.is_measuring() {
-        return if output.item_capacity == 0 && output.text_capacity == 0 {
-            YU_STORAGE_OK
-        } else {
-            YU_STORAGE_NULL_POINTER
-        };
+    if output.items.is_null()
+        && output.text.is_null()
+        && output.item_capacity == 0
+        && output.text_capacity == 0
+        && styles.is_none_or(|style| style.output.is_null() && style.capacity == 0)
+    {
+        return YU_STORAGE_OK;
     }
-    if output.items.is_null() || output.text.is_null() {
+    if output.items.is_null()
+        || output.text.is_null()
+        || styles.is_some_and(|style| {
+            style.output.is_null() && (!style.runs.is_empty() || style.capacity != 0)
+        })
+    {
         return YU_STORAGE_NULL_POINTER;
     }
-    if output.item_capacity < rows.len() || output.text_capacity < text.len() {
+    if output.item_capacity < rows.len()
+        || output.text_capacity < text.len()
+        || styles.is_some_and(|style| style.capacity < style.runs.len())
+    {
         return YU_STORAGE_BUFFER_TOO_SMALL;
     }
-    // SAFETY: both capacities were checked above, and the native caller
-    // supplied writable storage for that many bytes and items.
+    // SAFETY: all capacities were checked above, and the native caller
+    // supplied writable storage for each nonempty payload.
     unsafe {
         if !rows.is_empty() {
             ptr::copy_nonoverlapping(rows.as_ptr(), output.items, rows.len());
         }
         if !text.is_empty() {
             ptr::copy_nonoverlapping(text.as_ptr(), output.text, text.len());
+        }
+        if let Some(style) = styles.filter(|style| !style.runs.is_empty()) {
+            ptr::copy_nonoverlapping(style.runs.as_ptr(), style.output, style.runs.len());
         }
     }
     YU_STORAGE_OK
@@ -9615,33 +9633,7 @@ pub unsafe extern "C" fn yu_storage_session_outline_items(
         Ok(output) => output,
         Err(status) => return status,
     };
-    if style_count.is_null() || item_count.is_null() || text_length.is_null() {
-        return YU_STORAGE_NULL_POINTER;
-    }
-    // SAFETY: count pointers are caller-owned writable outputs checked above.
-    unsafe {
-        *style_count = runs.len();
-        *item_count = rows.len();
-        *text_length = display.len();
-    }
-    let measuring = items.is_null()
-        && text.is_null()
-        && styles.is_null()
-        && item_capacity == 0
-        && text_capacity == 0
-        && style_capacity == 0;
-    if !measuring {
-        if items.is_null() || text.is_null() {
-            return YU_STORAGE_NULL_POINTER;
-        }
-        if styles.is_null() && (!runs.is_empty() || style_capacity != 0) {
-            return YU_STORAGE_NULL_POINTER;
-        }
-        if style_capacity < runs.len() {
-            return YU_STORAGE_BUFFER_TOO_SMALL;
-        }
-    }
-    let status = write_panel_rows(
+    write_panel_rows(
         &rows,
         &display,
         &PanelOutput {
@@ -9651,15 +9643,14 @@ pub unsafe extern "C" fn yu_storage_session_outline_items(
             text,
             text_capacity,
             text_length,
+            styles: Some(PanelStyleOutput {
+                runs: &runs,
+                output: styles,
+                capacity: style_capacity,
+                count: style_count,
+            }),
         },
-    );
-    if status == YU_STORAGE_OK && !measuring && !runs.is_empty() {
-        // SAFETY: capacity was checked before any payload was copied.
-        unsafe {
-            ptr::copy_nonoverlapping(runs.as_ptr(), styles, runs.len());
-        }
-    }
-    status
+    )
 }
 
 /// 换一份搜索查询，立刻在当前这一版源码上扫出全部匹配。
@@ -9904,6 +9895,7 @@ pub unsafe extern "C" fn yu_storage_session_search_matches(
             text,
             text_capacity,
             text_length,
+            styles: None,
         },
     )
 }
