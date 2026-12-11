@@ -1674,16 +1674,42 @@ final class StorageBridge {
         } == StorageStatus.ok
     }
 
-    func nextSearchRange(forward: Bool) throws -> NSRange? {
+    func nextSearchRange(forward: Bool, afterSelection: Bool = false) throws -> NSRange? {
         var output = YuStorageAccessibilityRange()
         var found: UInt8 = 0
-        let status = yu_storage_session_next_search_match(handle, revision, forward ? 1 : 0, &output, &found)
+        let current = revision
+        let status = afterSelection
+            ? yu_storage_session_search_match_after_selection(handle, current, &output, &found)
+            : yu_storage_session_next_search_match(handle, current, forward ? 1 : 0, &output, &found)
         guard status == StorageStatus.ok else { throw BridgeError.operation(status) }
         guard found != 0 else { return nil }
         guard let start = Int(exactly: output.start_utf16), let end = Int(exactly: output.end_utf16), end >= start else {
             throw BridgeError.operation(StorageStatus.invalidSelection)
         }
         return NSRange(location: start, length: end - start)
+    }
+
+    private func searchRangeCount(revision: UInt64) -> Int? {
+        var count = 0
+        let status = yu_storage_session_search_ranges(handle, revision, nil, 0, &count)
+        return status == StorageStatus.ok && count >= 0 ? count : nil
+    }
+
+    var hasSearchMatches: Bool {
+        (searchRangeCount(revision: revision) ?? 0) > 0
+    }
+
+    var searchRangesIfAvailable: [NSRange]? {
+        let current = revision
+        guard let count = searchRangeCount(revision: current) else { return nil }
+        guard count > 0 else { return [] }
+        var values = Array(repeating: YuStorageAccessibilityRange(), count: count)
+        var written = 0
+        let status = values.withUnsafeMutableBufferPointer {
+            yu_storage_session_search_ranges(handle, current, $0.baseAddress, $0.count, &written)
+        }
+        guard status == StorageStatus.ok, written == count else { return nil }
+        return values.map { NativeAccessibilityRange($0).range }
     }
 
     func searchQueryFromSelection() throws -> String? {

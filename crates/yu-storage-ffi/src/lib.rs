@@ -9792,6 +9792,31 @@ pub unsafe extern "C" fn yu_storage_session_next_search_match(
     output: *mut YuStorageAccessibilityRange,
     found: *mut u8,
 ) -> i32 {
+    unsafe { search_navigation_output(session, expected_revision, forward, false, output, found) }
+}
+
+/// Resolve the first match starting at or after the primary selection end,
+/// wrapping to the first match. Used after a successful replacement.
+/// # Safety
+/// Session must be live; output and found must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yu_storage_session_search_match_after_selection(
+    session: *const YuStorageSession,
+    expected_revision: u64,
+    output: *mut YuStorageAccessibilityRange,
+    found: *mut u8,
+) -> i32 {
+    unsafe { search_navigation_output(session, expected_revision, 1, true, output, found) }
+}
+
+unsafe fn search_navigation_output(
+    session: *const YuStorageSession,
+    expected_revision: u64,
+    forward: u8,
+    after_selection: bool,
+    output: *mut YuStorageAccessibilityRange,
+    found: *mut u8,
+) -> i32 {
     let Some(session) = (unsafe { session.as_ref() }) else {
         return YU_STORAGE_NULL_POINTER;
     };
@@ -9808,9 +9833,15 @@ pub unsafe extern "C" fn yu_storage_session_next_search_match(
     if editor.composition().is_some() {
         return YU_STORAGE_INVALID_STATE;
     }
+    let selection = editor.selection().ordered_range();
+    let selection = if after_selection {
+        TextRange::empty(selection.end())
+    } else {
+        selection
+    };
     let target = editor
         .search()
-        .and_then(|search| search.next_match(editor.selection().ordered_range(), forward != 0));
+        .and_then(|search| search.next_match(selection, forward != 0));
     let mut result = YuStorageAccessibilityRange {
         revision: expected_revision,
         start_utf16: 0,
@@ -9818,19 +9849,62 @@ pub unsafe extern "C" fn yu_storage_session_next_search_match(
     };
     if let Some(range) = target {
         let snapshot = editor.snapshot();
-        let (Ok(start), Ok(end)) = (
-            snapshot.utf16_offset(range.start()),
-            snapshot.utf16_offset(range.end()),
-        ) else {
-            return YU_STORAGE_INVALID_SELECTION;
+        let (start, end) = match source_utf16_range(&snapshot, range) {
+            Ok(offsets) => offsets,
+            Err(status) => return status,
         };
-        result.start_utf16 = start.get();
-        result.end_utf16 = end.get();
+        result.start_utf16 = start;
+        result.end_utf16 = end;
     }
     unsafe {
         output.write(result);
         found.write(u8::from(target.is_some()));
     }
+    YU_STORAGE_OK
+}
+
+/// Read only the ordered source ranges of the current search matches.
+/// A null output and zero capacity queries the count without converting
+/// offsets or constructing display data. No payload is copied on failure.
+/// # Safety
+/// Session must be live, written writable, and non-null output writable for
+/// capacity ranges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yu_storage_session_search_ranges(
+    session: *const YuStorageSession,
+    expected_revision: u64,
+    output: *mut YuStorageAccessibilityRange,
+    capacity: usize,
+    written: *mut usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_ref() }) else {
+        return YU_STORAGE_NULL_POINTER;
+    };
+    if let Err(status) = validate_revision(&session.session, expected_revision) {
+        return status;
+    }
+    let editor = session.session.document().editor();
+    let matches = editor.search().map_or(&[][..], |search| search.matches());
+    match prepare_counted_output(output, capacity, written, matches.len()) {
+        Ok(true) => {}
+        Ok(false) => return YU_STORAGE_OK,
+        Err(status) => return status,
+    }
+    let snapshot = editor.snapshot();
+    let mut ranges = Vec::with_capacity(matches.len());
+    for &range in matches {
+        let (start_utf16, end_utf16) = match source_utf16_range(&snapshot, range) {
+            Ok(offsets) => offsets,
+            Err(status) => return status,
+        };
+        ranges.push(YuStorageAccessibilityRange {
+            revision: expected_revision,
+            start_utf16,
+            end_utf16,
+        });
+    }
+    // SAFETY: all ranges were converted and the capacity was checked above.
+    unsafe { ptr::copy_nonoverlapping(ranges.as_ptr(), output, ranges.len()) };
     YU_STORAGE_OK
 }
 
@@ -17257,6 +17331,61 @@ mod tests {
                 .ordered_range()
                 .is_empty()
         );
+        let mut count = 99;
+        assert_eq!(
+            unsafe { yu_storage_session_search_ranges(raw, 0, ptr::null_mut(), 0, &mut count) },
+            YU_STORAGE_OK
+        );
+        assert_eq!(count, 2);
+        let mut ranges = [YuStorageAccessibilityRange::default(); 2];
+        assert_eq!(
+            unsafe { yu_storage_session_search_ranges(raw, 0, ranges.as_mut_ptr(), 1, &mut count) },
+            YU_STORAGE_BUFFER_TOO_SMALL
+        );
+        assert_eq!(count, 2);
+        assert_eq!(ranges, [YuStorageAccessibilityRange::default(); 2]);
+        assert_eq!(
+            unsafe {
+                yu_storage_session_search_ranges(raw, 0, ranges.as_mut_ptr(), ranges.len(), &mut count)
+            },
+            YU_STORAGE_OK
+        );
+        assert_eq!(count, 2);
+        assert_eq!(
+            ranges.map(|range| (range.revision, range.start_utf16, range.end_utf16)),
+            [(0, 0, 2), (0, 4, 6)]
+        );
+        assert_eq!(
+            unsafe { yu_storage_session_search_ranges(raw, 1, ptr::null_mut(), 0, &mut count) },
+            YU_STORAGE_STALE_REVISION
+        );
+        for (anchor, focus, expected) in [
+            (0, 0, (0, 2)),
+            (0, 4, (4, 6)),
+            (4, 0, (4, 6)),
+            (4, 6, (0, 2)),
+        ] {
+            assert_eq!(
+                unsafe { yu_storage_session_set_selection_endpoints(raw, 0, anchor, focus, 1) },
+                YU_STORAGE_OK
+            );
+            let selection = unsafe { &*raw }.session.selection();
+            assert_eq!(
+                unsafe {
+                    yu_storage_session_search_match_after_selection(raw, 0, &mut output, &mut found)
+                },
+                YU_STORAGE_OK
+            );
+            assert_eq!(found, 1);
+            assert_eq!((output.start_utf16, output.end_utf16), expected);
+            assert_eq!(unsafe { &*raw }.session.selection().ordered_range(), selection.ordered_range());
+        }
+        assert_eq!(
+            unsafe {
+                yu_storage_session_search_match_after_selection(raw, 1, &mut output, &mut found)
+            },
+            YU_STORAGE_STALE_REVISION
+        );
         assert_eq!(
             unsafe { yu_storage_session_set_selection_endpoints(raw, 0, 0, 2, 1) },
             YU_STORAGE_OK
@@ -17322,6 +17451,18 @@ mod tests {
         );
         assert_eq!(
             unsafe { yu_storage_session_next_search_match(raw, 0, 1, &mut output, &mut found) },
+            YU_STORAGE_OK
+        );
+        assert_eq!(found, 0);
+        assert_eq!(
+            unsafe { yu_storage_session_search_ranges(raw, 0, ptr::null_mut(), 0, &mut count) },
+            YU_STORAGE_OK
+        );
+        assert_eq!(count, 0);
+        assert_eq!(
+            unsafe {
+                yu_storage_session_search_match_after_selection(raw, 0, &mut output, &mut found)
+            },
             YU_STORAGE_OK
         );
         assert_eq!(found, 0);

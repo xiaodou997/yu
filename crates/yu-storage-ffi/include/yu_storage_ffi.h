@@ -1007,6 +1007,14 @@ int32_t yu_storage_session_set_search_query_options(
 int32_t yu_storage_session_next_search_match(
     const YuStorageSession *session, uint64_t expected_revision, uint8_t forward,
     YuStorageAccessibilityRange *output, uint8_t *found);
+/* First match at or after selection end, wrapping to the first. Read-only. */
+int32_t yu_storage_session_search_match_after_selection(
+    const YuStorageSession *session, uint64_t expected_revision,
+    YuStorageAccessibilityRange *output, uint8_t *found);
+/* Ordered UTF-16 search ranges, without display labels. NULL/0 queries count. */
+int32_t yu_storage_session_search_ranges(
+    const YuStorageSession *session, uint64_t expected_revision,
+    YuStorageAccessibilityRange *output, size_t capacity, size_t *written);
 /* Two-pass UTF-8 selection query, <=4096 bytes; empty means ineligible. */
 int32_t yu_storage_session_copy_search_selection(
     const YuStorageSession *session, uint64_t expected_revision,

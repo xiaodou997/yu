@@ -729,12 +729,7 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
             // A successful edit already refreshes through onDocumentChange.
             refreshSearch(force: !changed)
             if !all {
-                let next: NSRange?
-                if changed, let matches = bridge.searchMatchesIfAvailable {
-                    next = (matches.first { $0.range.location >= NSMaxRange(bridge.selection.range) } ?? matches.first)?.range
-                } else {
-                    next = try bridge.nextSearchRange(forward: true)
-                }
+                let next = try bridge.nextSearchRange(forward: true, afterSelection: changed)
                 if let next { textView.navigate(toSource: next) }
             }
             scheduleVisualSubmit()
@@ -772,8 +767,7 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
     /// （`SearchState::matches`），恰好就是 `Selections` 要的形状。primary 取
     /// **当前那一处**——光标本来在哪，替换之后就还在哪，滚动也不会跳。
     @objc fileprivate func selectAllMatchesFromMenu(_ sender: Any?) {
-        guard let matches = bridge.searchMatchesIfAvailable, !matches.isEmpty else { return }
-        let ranges = matches.map { $0.range }
+        guard let ranges = bridge.searchRangesIfAvailable, !ranges.isEmpty else { return }
         let cursor = bridge.selection.range
         let primary = ranges.firstIndex(where: { $0 == cursor })
             ?? ranges.firstIndex(where: { $0.location >= cursor.location })
@@ -3352,7 +3346,7 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         if menuItem.action == #selector(selectAllMatchesFromMenu(_:)) {
             // 没有查询就没有「下一个」，也没有「全部匹配」。灰掉比按下去什么
             // 也不发生要诚实。
-            return !(bridge.searchMatchesIfAvailable ?? []).isEmpty
+            return bridge.hasSearchMatches
         }
         return true
     }
