@@ -16872,6 +16872,26 @@ mod tests {
     /// 由**装饰**剥掉、`🙂` 让字节偏移与 UTF-16 偏移给出两组不同的数字。
     #[test]
     fn ffi_outline_items_carry_the_hierarchy_and_the_panel_line() {
+        type Visits = Vec<(Vec<YuStorageOutlineItem>, Vec<u8>, Vec<YuStorageOutlineStyleRun>)>;
+        unsafe extern "C" fn record(
+            context: *mut c_void,
+            items: *const YuStorageOutlineItem,
+            count: usize,
+            text: *const u8,
+            length: usize,
+            styles: *const YuStorageOutlineStyleRun,
+            style_count: usize,
+        ) {
+            // The visitor supplies live, aligned slices even when empty.
+            // The test owns the context and retains only copies of the data.
+            unsafe {
+                (&mut *context.cast::<Visits>()).push((
+                    std::slice::from_raw_parts(items, count).to_vec(),
+                    std::slice::from_raw_parts(text, length).to_vec(),
+                    std::slice::from_raw_parts(styles, style_count).to_vec(),
+                ));
+            }
+        }
         let id = temp_id();
         let path = std::env::temp_dir().join(format!("yu-storage-ffi-outline-{id}.md"));
         let source = "# 🙂 **粗** 一级\n\n段落\n\n## 收尾 ##\n\nSetext\n===\n";
@@ -17030,7 +17050,20 @@ mod tests {
                     &mut run_count,
                 )
             };
+            let mut visits = Visits::new();
+            assert_eq!(
+                unsafe {
+                    yu_storage_session_visit_outline_items(
+                        raw,
+                        revision,
+                        (&mut visits as *mut Visits).cast(),
+                        Some(record),
+                    )
+                },
+                status
+            );
             if status != YU_STORAGE_OK {
+                assert!(visits.is_empty());
                 return Err(status);
             }
             let mut items = vec![YuStorageOutlineItem::default(); count];
@@ -17058,6 +17091,7 @@ mod tests {
             }
             assert_eq!(written, count, "两遍给出的条数必须一致");
             assert_eq!(text_written, text_length, "两遍给出的文本长度必须一致");
+            assert_eq!(visits, vec![(items.clone(), text.clone(), runs.clone())]);
             if revision == 0 {
                 let first = &items[0];
                 let slice = &runs[first.style_offset as usize
@@ -17156,6 +17190,32 @@ mod tests {
 
         assert_eq!(read(1), Err(YU_STORAGE_STALE_REVISION));
 
+        assert_eq!(
+            unsafe { yu_storage_session_visit_outline_items(raw, 0, ptr::null_mut(), None) },
+            YU_STORAGE_NULL_POINTER
+        );
+        unsafe { yu_storage_session_destroy(raw) };
+
+        // A document without headings still delivers exactly one empty payload.
+        fs::write(&path, "plain paragraph").expect("empty outline fixture");
+        let mut raw = ptr::null_mut();
+        assert_eq!(
+            unsafe { yu_storage_session_open(path_bytes.as_ptr(), path_bytes.len(), &mut raw) },
+            YU_STORAGE_OK
+        );
+        let mut visits = Visits::new();
+        assert_eq!(
+            unsafe {
+                yu_storage_session_visit_outline_items(
+                    raw,
+                    0,
+                    (&mut visits as *mut Visits).cast(),
+                    Some(record),
+                )
+            },
+            YU_STORAGE_OK
+        );
+        assert_eq!(visits, vec![(vec![], vec![], vec![])]);
         unsafe { yu_storage_session_destroy(raw) };
         fs::remove_file(path).expect("cleanup");
     }
@@ -17469,6 +17529,22 @@ mod tests {
 
     #[test]
     fn ffi_search_matches_carry_utf16_and_the_panel_line() {
+        type Visits = Vec<(Vec<YuStorageSearchMatch>, Vec<u8>)>;
+        unsafe extern "C" fn record(
+            context: *mut c_void,
+            items: *const YuStorageSearchMatch,
+            count: usize,
+            text: *const u8,
+            length: usize,
+        ) {
+            // Copy the payload before the synchronous visitor returns.
+            unsafe {
+                (&mut *context.cast::<Visits>()).push((
+                    std::slice::from_raw_parts(items, count).to_vec(),
+                    std::slice::from_raw_parts(text, length).to_vec(),
+                ));
+            }
+        }
         let id = temp_id();
         let path = std::env::temp_dir().join(format!("yu-storage-ffi-search-{id}.md"));
         // 🙂 让字节偏移与 UTF-16 偏移分开：`目标` 在字节里从 9 起，在 UTF-16
@@ -17497,7 +17573,20 @@ mod tests {
                     &mut text_length,
                 )
             };
+            let mut visits = Visits::new();
+            assert_eq!(
+                unsafe {
+                    yu_storage_session_visit_search_matches(
+                        raw,
+                        revision,
+                        (&mut visits as *mut Visits).cast(),
+                        Some(record),
+                    )
+                },
+                status
+            );
             if status != YU_STORAGE_OK {
+                assert!(visits.is_empty());
                 return Err(status);
             }
             let mut values = vec![YuStorageSearchMatch::default(); count];
@@ -17521,6 +17610,7 @@ mod tests {
             }
             assert_eq!(written, count, "两遍给出的条数必须一致");
             assert_eq!(text_written, text_length, "两遍给出的文本长度必须一致");
+            assert_eq!(visits, vec![(values.clone(), text.clone())]);
             Ok((values, String::from_utf8(text).expect("文本是合法 UTF-8")))
         };
 
@@ -17554,6 +17644,28 @@ mod tests {
         );
         assert_eq!(display(&hits[3]), "目标");
         assert_eq!(text, "🙂 目标段落里也有目标，还有目标。目标");
+
+        // Search changes without advancing the source revision. A new visitor
+        // must publish the new query, not a payload retained by revision alone.
+        let other_query = "还有".as_bytes();
+        assert_eq!(
+            unsafe {
+                yu_storage_session_set_search_query(raw, other_query.as_ptr(), other_query.len())
+            },
+            YU_STORAGE_OK
+        );
+        let (other_hits, other_text) = matches(0).expect("new query on same revision");
+        assert_eq!(other_hits.len(), 1);
+        assert_eq!(other_text, "段落里也有目标，还有目标。");
+        assert_eq!(
+            unsafe { yu_storage_session_set_search_query(raw, query.as_ptr(), query.len()) },
+            YU_STORAGE_OK
+        );
+        assert_eq!(matches(0).expect("restored query"), (hits, text));
+        assert_eq!(
+            unsafe { yu_storage_session_visit_search_matches(raw, 0, ptr::null_mut(), None) },
+            YU_STORAGE_NULL_POINTER
+        );
 
         // 条目数组小了要拒绝，不能拷半份出去。
         let mut short = vec![YuStorageSearchMatch::default(); 1];
