@@ -50,7 +50,7 @@ pub use command::{
 pub use decorations::{DecorationCache, DecorationCacheStats, DecorationError};
 pub use document::{
     EditorDocument, EditorDocumentError, EditorRenderSnapshot, EditorState, ImageProperties,
-    LayoutContext, LayoutQuery, LayoutSnapshot, SnapshotBlock, SnapshotContainer,
+    IntegratedLayoutPublication, LayoutContext, LayoutQuery, LayoutSnapshot, SnapshotBlock, SnapshotContainer,
     TableColumnWidthRecord,
 };
 pub use image::{

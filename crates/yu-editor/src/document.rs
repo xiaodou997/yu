@@ -50,7 +50,9 @@ mod table_words;
 mod tabular_text;
 use layout_context::LayoutMeasurements;
 pub use layout_context::{EditorRenderSnapshot, LayoutContext};
-pub use layout_snapshot::{LayoutQuery, LayoutSnapshot, SnapshotBlock, SnapshotContainer};
+pub use layout_snapshot::{
+    IntegratedLayoutPublication, LayoutQuery, LayoutSnapshot, SnapshotBlock, SnapshotContainer,
+};
 
 /// Mutable transaction state. It is never captured by a layout worker.
 #[derive(Debug)]
@@ -6747,6 +6749,82 @@ prefix **羽🙂** suffix
         let before = owned.viewport_stats();
         foreign.merge_owned_into_layout_context(&mut owned);
         assert_eq!(owned.viewport_stats(), before);
+    }
+
+    #[test]
+    fn integrated_publication_matches_double_adoption_and_can_be_discarded() {
+        let source = "first paragraph with wrapping\n\nsecond paragraph\n\nlast paragraph\n";
+        let mut owner = EditorDocument::new(source);
+        owner
+            .set_viewport_config(ViewportConfig::new(
+                LayoutConfig::new(80.0, 16.0),
+                16.0,
+                0.0,
+            ))
+            .expect("config");
+        owner
+            .layout_snapshot_for_source(ByteOffset::ZERO, &WideShaper)
+            .expect("first");
+        let mut worker = owner.capture_render_snapshot().into_layout_context();
+        let second = ByteOffset::new(source.find("second").expect("second") as u64);
+        let last = ByteOffset::new(source.find("last").expect("last") as u64);
+        let publication = worker
+            .layout_snapshot_for_source(second, &WideShaper)
+            .expect("worker second");
+        owner
+            .layout_snapshot_for_source(last, &WideShaper)
+            .expect("owner last");
+        let mut legacy = owner.capture_render_snapshot().into_layout_context();
+        let mut rejected = owner.capture_render_snapshot().into_layout_context();
+
+        assert!(legacy.integrate_layout_measurements(&publication));
+        legacy.block_decorations(0).expect("resource discovery");
+        assert!(legacy.adopt_layout_snapshot(Arc::clone(&publication)));
+
+        let mut pending = owner
+            .integrate_layout_for_publication(Arc::clone(&publication))
+            .expect("compatible origins");
+        assert!(pending.context().current_layout_snapshot().is_none());
+        pending.block_decorations(0).expect("resource discovery");
+        assert_eq!(pending.layout().geometry_version(), publication.geometry_version());
+        pending.publish();
+        assert!(Arc::ptr_eq(owner.layout_snapshot.as_ref().expect("published"), &publication));
+        assert_eq!(owner.viewport_stats(), legacy.viewport_stats());
+        assert_eq!(owner.viewport_stats().measured(), 3);
+        assert_eq!(owner.viewport.height_index(), legacy.viewport.height_index());
+        assert_eq!(owner.viewport.geometry_generation(), legacy.viewport.geometry_generation());
+        assert_eq!(owner.layout_cache_stats(), legacy.layout_cache_stats());
+
+        let pending = rejected
+            .integrate_layout_for_publication(Arc::clone(&publication))
+            .expect("compatible origins");
+        drop(pending);
+        assert!(rejected.current_layout_snapshot().is_none());
+        assert_eq!(rejected.viewport.height_index(), legacy.viewport.height_index());
+        assert_eq!(rejected.layout_cache_stats(), legacy.layout_cache_stats());
+
+        owner.set_resource_geometry_version(1);
+        assert!(owner.integrate_layout_for_publication(publication).is_none());
+    }
+
+    #[test]
+    fn integrated_publication_rejects_changed_prefix_but_keeps_measurements() {
+        let source = "first paragraph\n\nsecond paragraph";
+        let mut owner = EditorDocument::new(source);
+        let mut worker = owner.capture_render_snapshot().into_layout_context();
+        let second = ByteOffset::new(source.find("second").expect("second") as u64);
+        let publication = worker
+            .layout_snapshot_for_source(second, &WideShaper)
+            .expect("worker second");
+        owner
+            .layout_snapshot_for_source(ByteOffset::ZERO, &WideShaper)
+            .expect("owner first");
+        let prefix = owner.viewport.height_index().prefix_height(1);
+        owner.viewport.set_block_height(0, prefix + 1000.0).expect("changed prefix");
+        assert!(owner.integrate_layout_for_publication(publication).is_none());
+        assert!(owner.current_layout_snapshot().is_none());
+        assert_eq!(owner.viewport_stats().measured(), 2);
+        assert_eq!(owner.viewport.height_index().prefix_height(1), prefix + 1000.0);
     }
 
     #[test]

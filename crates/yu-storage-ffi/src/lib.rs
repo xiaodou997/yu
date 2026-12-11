@@ -7406,7 +7406,6 @@ fn macos_image_requests(
     block_indices: &[(usize, ImageRequestPriority)],
 ) -> Result<ImageRequestPlan, i32> {
     let source = session.session.snapshot();
-    let revision = session.session.revision();
     let definitions = session
         .session
         .document()
@@ -7414,14 +7413,25 @@ fn macos_image_requests(
         .markdown()
         .reference_definitions()
         .clone();
+    macos_image_requests_from(&source, &definitions, block_indices, |index| {
+        session.session.block_decorations(index)
+            .map(|decorations| block_images(&decorations))
+            .map_err(storage_status)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_image_requests_from(
+    source: &TextSnapshot,
+    definitions: &yu_markdown::ReferenceDefinitionIndex,
+    block_indices: &[(usize, ImageRequestPriority)],
+    mut images: impl FnMut(usize) -> Result<Vec<ImageSpan>, i32>,
+) -> Result<ImageRequestPlan, i32> {
+    let revision = source.revision();
     let mut candidates = Vec::new();
     for &(block_index, priority) in block_indices {
-        let decorations = session
-            .session
-            .block_decorations(block_index)
-            .map_err(storage_status)?;
-        for image in block_images(&decorations) {
-            let Some(key) = image_resource_key(&source, image, &definitions) else {
+        for image in images(block_index)? {
+            let Some(key) = image_resource_key(source, image, definitions) else {
                 continue;
             };
             let request = ImageRequest::new(revision, image.source(), key.destination().to_owned())
@@ -8157,24 +8167,24 @@ fn macos_render_host_background_frame(
         return Err(YU_STORAGE_RENDER_BUSY);
     }
     state.frame_worker_request = None;
-    if !session
+    let path = session.session.path().to_path_buf();
+    let Some(mut integrated) = session
         .session
         .document_mut()
         .editor_mut()
-        .integrate_layout_measurements(&output.layout)
-    {
+        .integrate_layout_for_publication(output.layout)
+    else {
         return Err(YU_STORAGE_RENDER_BUSY);
-    }
+    };
     // Visible block discovery was done by the worker. Keep this small result
     // so subsequent resource notifications can be collected without layout.
     state.visible_blocks = output.viewport_blocks.clone();
     state.visibility_revision = Some(revision);
-    let plan = macos_image_requests(session, &output.viewport_blocks)?;
-    let path = session.session.path().to_path_buf();
-    let state = session
-        .macos_render_host
-        .as_mut()
-        .ok_or(YU_STORAGE_RENDER_HOST_UNAVAILABLE)?;
+    let source = integrated.context().snapshot();
+    let definitions = integrated.context().markdown().reference_definitions().clone();
+    let plan = macos_image_requests_from(&source, &definitions, &output.viewport_blocks, |index| {
+        integrated.block_decorations(index).map(block_images).map_err(status_from_editor_error)
+    })?;
     state.image_resources.sync(
         plan,
         revision,
@@ -8217,22 +8227,13 @@ fn macos_render_host_background_frame(
         .host
         .accept_publication(output.publication.clone())
         .map_err(|_| YU_STORAGE_RENDER_HOST_UNAVAILABLE)?;
-    state.layout_pending = output.layout.layout_pending();
+    state.layout_pending = integrated.layout().layout_pending();
     state.last_publication = Some(output.publication);
     state.prepared_build = Some(key);
     state.builder.replace_atlas(output.atlas);
     state.resource_completion_generation = ticket.resource_generation;
-    // Install the measurements used by the accepted frame before AppKit asks
-    // for caret/hit-test geometry. Rejected worker outputs never reach here.
-    let adopted = session
-        .session
-        .document_mut()
-        .editor_mut()
-        .adopt_layout_snapshot(output.layout);
-    debug_assert!(
-        adopted,
-        "layout was validated before publication acceptance"
-    );
+    // Publish the already integrated geometry only after frame acceptance.
+    integrated.publish();
     let visible = output
         .viewport_blocks
         .iter()

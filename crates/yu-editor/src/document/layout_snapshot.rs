@@ -190,6 +190,37 @@ impl PartialEq for LayoutSnapshot {
     }
 }
 
+/// Measurements have been integrated, but the host has not accepted the frame.
+/// The exclusive borrow prevents intervening layout mutations. Dropping this
+/// handle retains the measurements without publishing the rejected geometry.
+pub struct IntegratedLayoutPublication<'a> {
+    context: &'a mut LayoutContext,
+    snapshot: Arc<LayoutSnapshot>,
+}
+
+impl IntegratedLayoutPublication<'_> {
+    pub fn context(&self) -> &LayoutContext {
+        self.context
+    }
+
+    pub fn layout(&self) -> &LayoutSnapshot {
+        &self.snapshot
+    }
+
+    /// Resource discovery may populate decorations, not change layout inputs.
+    pub fn block_decorations(
+        &mut self,
+        index: usize,
+    ) -> Result<&BlockDecorations, EditorDocumentError> {
+        self.context.block_decorations(index)
+    }
+
+    /// Install geometry after the host's resource and publication checks.
+    pub fn publish(self) {
+        self.context.layout_snapshot = Some(self.snapshot);
+    }
+}
+
 impl LayoutSnapshot {
     pub(super) fn new(
         context: &LayoutContext,
@@ -471,6 +502,20 @@ impl LayoutContext {
         snapshot.blocks().iter().all(|block| {
             let index = block.metadata().index();
             (self.viewport.height_index().prefix_height(index) - block.metadata().y()).abs() < 0.001
+        })
+    }
+
+    /// Integrate once and reserve publication until the host accepts the frame.
+    pub fn integrate_layout_for_publication(
+        &mut self,
+        snapshot: Arc<LayoutSnapshot>,
+    ) -> Option<IntegratedLayoutPublication<'_>> {
+        if !self.integrate_layout_measurements(&snapshot) {
+            return None;
+        }
+        Some(IntegratedLayoutPublication {
+            context: self,
+            snapshot,
         })
     }
 
