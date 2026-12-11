@@ -984,6 +984,17 @@ int32_t yu_storage_session_outline_items(
     YuStorageOutlineItem *items, size_t item_capacity, size_t *item_count,
     uint8_t *text, size_t text_capacity, size_t *text_length,
     YuStorageOutlineStyleRun *styles, size_t style_capacity, size_t *style_count);
+/* Synchronous single-build alternative. The visitor runs exactly once on
+ * success (including empty results), never on error, on the session owner
+ * thread. Buffers are read-only and valid only during the visitor; lengths
+ * may be zero. Do not retain pointers, reenter the session or unwind. */
+typedef void (*YuStorageOutlineVisitor)(void *context,
+    const YuStorageOutlineItem *items, size_t count,
+    const uint8_t *text, size_t text_length,
+    const YuStorageOutlineStyleRun *styles, size_t style_count);
+int32_t yu_storage_session_visit_outline_items(
+    YuStorageSession *session, uint64_t expected_revision,
+    void *context, YuStorageOutlineVisitor visitor);
 /* 换一份搜索查询，立刻在当前源码上扫出全部匹配。text 传 NULL、text_length
  * 传 0 表示收掉搜索。不校验 Revision：查询与源码正交。 */
 int32_t yu_storage_session_set_search_query(
@@ -1020,6 +1031,13 @@ int32_t yu_storage_session_search_matches(
     YuStorageSession *session, uint64_t expected_revision,
     YuStorageSearchMatch *items, size_t item_capacity, size_t *item_count,
     uint8_t *text, size_t text_capacity, size_t *text_length);
+/* Same synchronous lifetime and non-reentrancy contract as the outline visitor. */
+typedef void (*YuStorageSearchVisitor)(void *context,
+    const YuStorageSearchMatch *items, size_t count,
+    const uint8_t *text, size_t text_length);
+int32_t yu_storage_session_visit_search_matches(
+    YuStorageSession *session, uint64_t expected_revision,
+    void *context, YuStorageSearchVisitor visitor);
 int32_t yu_storage_session_accessibility_line_range(
     const YuStorageSession *session, uint64_t expected_revision, uint64_t line,
     YuStorageAccessibilityRange *output);

@@ -9662,6 +9662,49 @@ pub unsafe extern "C" fn yu_storage_session_outline_items(
     )
 }
 
+/// A synchronous visitor over one complete outline payload.
+pub type YuStorageOutlineVisitor = unsafe extern "C" fn(
+    *mut c_void,
+    *const YuStorageOutlineItem,
+    usize,
+    *const u8,
+    usize,
+    *const YuStorageOutlineStyleRun,
+    usize,
+);
+
+/// Build the outline once and visit its rows, text and styles together.
+/// # Safety
+/// The session must be live and exclusively accessed on its owner thread.
+/// The visitor is called synchronously exactly once on success (including an
+/// empty result), never on error. All buffers are read-only and valid only
+/// during the visitor; lengths may be zero. The context must be valid for the
+/// visitor. It must not retain the pointers, reenter the session or unwind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yu_storage_session_visit_outline_items(
+    session: *mut YuStorageSession,
+    expected_revision: u64,
+    context: *mut c_void,
+    visitor: Option<YuStorageOutlineVisitor>,
+) -> i32 {
+    let (Some(session), Some(visit)) = (unsafe { session.as_mut() }, visitor) else {
+        return YU_STORAGE_NULL_POINTER;
+    };
+    if let Err(status) = validate_revision(&session.session, expected_revision) {
+        return status;
+    }
+    let (rows, text, runs) = match outline_rows_output(&mut session.session) {
+        Ok(output) => output,
+        Err(status) => return status,
+    };
+    // SAFETY: all owned buffers remain live for this synchronous visitor.
+    unsafe {
+        visit(context, rows.as_ptr(), rows.len(), text.as_ptr(), text.len(),
+            runs.as_ptr(), runs.len());
+    }
+    YU_STORAGE_OK
+}
+
 /// 换一份搜索查询，立刻在当前这一版源码上扫出全部匹配。
 ///
 /// 空查询留下一份 0 个匹配的状态（面板要靠它显示「没有结果」）；
@@ -9907,6 +9950,39 @@ pub unsafe extern "C" fn yu_storage_session_search_matches(
             styles: None,
         },
     )
+}
+
+/// A synchronous visitor over one complete search payload.
+pub type YuStorageSearchVisitor =
+    unsafe extern "C" fn(*mut c_void, *const YuStorageSearchMatch, usize, *const u8, usize);
+
+/// Build the current search results once and visit the rows and text together.
+/// # Safety
+/// The session must be live and exclusively accessed on its owner thread.
+/// The visitor is called synchronously exactly once on success (including an
+/// empty result), never on error. All buffers are read-only and valid only
+/// during the visitor; lengths may be zero. The context must be valid for the
+/// visitor. It must not retain the pointers, reenter the session or unwind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yu_storage_session_visit_search_matches(
+    session: *mut YuStorageSession,
+    expected_revision: u64,
+    context: *mut c_void,
+    visitor: Option<YuStorageSearchVisitor>,
+) -> i32 {
+    let (Some(session), Some(visit)) = (unsafe { session.as_mut() }, visitor) else {
+        return YU_STORAGE_NULL_POINTER;
+    };
+    if let Err(status) = validate_revision(&session.session, expected_revision) {
+        return status;
+    }
+    let (rows, text) = match search_rows_output(&mut session.session, expected_revision) {
+        Ok(output) => output,
+        Err(status) => return status,
+    };
+    // SAFETY: all owned buffers remain live for this synchronous visitor.
+    unsafe { visit(context, rows.as_ptr(), rows.len(), text.as_ptr(), text.len()) };
+    YU_STORAGE_OK
 }
 
 /// Returns one logical LF-delimited line range from a source-backed

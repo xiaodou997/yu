@@ -641,7 +641,8 @@ struct NativeOutlineItem {
 
     let styleRuns: [NativeOutlineStyleRun]
 
-    init(_ value: YuStorageOutlineItem, text: [UInt8], styles: [YuStorageOutlineStyleRun]) {
+    init(_ value: YuStorageOutlineItem, text: UnsafeBufferPointer<UInt8>,
+         styles: UnsafeBufferPointer<YuStorageOutlineStyleRun>) {
         let offset = Int(value.style_offset)
         let end = offset + Int(value.style_count)
         styleRuns = styles[offset..<end].map {
@@ -702,7 +703,7 @@ struct NativeSearchMatch: Equatable {
 /// 越界或不是合法 UTF-8 时给空串：那是「这一版拿不到」，面板上少一行字，
 /// 而不是一个谁也说不清的字符串。两样都不该发生——同一次调用给的偏移与文本
 /// 必然对得上，这里守的是别人日后把它们拆成两个入口。
-private func decodePanelText(_ text: [UInt8], offset: UInt64, length: UInt64) -> String {
+private func decodePanelText(_ text: UnsafeBufferPointer<UInt8>, offset: UInt64, length: UInt64) -> String {
     let start = Int(offset)
     let end = start + Int(length)
     guard start >= 0, end >= start, end <= text.count else { return "" }
@@ -1637,55 +1638,24 @@ final class StorageBridge {
     /// 这一版的大纲：文档里全部标题，按文档顺序（也就是前序），带层级、
     /// 面板上那一行文字、跨刷新的身份。
     ///
-    /// 两遍协议，**两个缓冲区一起**：条目里的偏移指进同一次调用拷出的那段
-    /// UTF-8，分成两个入口就有了两个可以对不上的答案。刷新可能与关闭、重载
-    /// 或外部改动撞在一起，所以 Revision 失配返回 nil 而不是中止进程——面板
-    /// 保留上一版，比让一次刷新杀掉进程好。
+    /// 一次构建，条目、UTF-8 和样式只在同步回调期间借用。
+    /// 返回的是 Swift 自有值；Revision 失配或其他错误返回 nil。
     var outlineItemsIfAvailable: [NativeOutlineItem]? {
         let revision = self.revision
-        var count = 0
-        var textLength = 0
-        var styleCount = 0
-        let countStatus = yu_storage_session_outline_items(
-            handle,
-            revision,
-            nil,
-            0,
-            &count,
-            nil,
-            0,
-            &textLength, nil, 0, &styleCount
-        )
-        guard countStatus == StorageStatus.ok else { return nil }
-        guard count > 0 else { return [] }
-
-        var values = Array(repeating: YuStorageOutlineItem(), count: count)
-        var text = [UInt8](repeating: 0, count: textLength)
-        var written = 0
-        var textWritten = 0
-        var styles = Array(repeating: YuStorageOutlineStyleRun(), count: styleCount)
-        var stylesWritten = 0
-        let status = values.withUnsafeMutableBufferPointer { buffer in
-            text.withUnsafeMutableBufferPointer { textBuffer in
-                styles.withUnsafeMutableBufferPointer { styleBuffer in
-                    yu_storage_session_outline_items(
-                        handle,
-                        revision,
-                        buffer.baseAddress,
-                        buffer.count,
-                        &written,
-                        textBuffer.baseAddress,
-                        textBuffer.count,
-                        &textWritten,
-                        styleBuffer.baseAddress, styleBuffer.count, &stylesWritten
-                    )
-                }
+        var result: [NativeOutlineItem]?
+        let status = withUnsafeMutablePointer(to: &result) { output in
+            yu_storage_session_visit_outline_items(handle, revision, UnsafeMutableRawPointer(output)) {
+                context, items, count, text, textLength, styles, styleCount in
+                guard let context else { return }
+                let bytes = UnsafeBufferPointer(start: text, count: textLength)
+                let runs = UnsafeBufferPointer(start: styles, count: styleCount)
+                context.assumingMemoryBound(to: Optional<[NativeOutlineItem]>.self).pointee =
+                    UnsafeBufferPointer(start: items, count: count).map {
+                        NativeOutlineItem($0, text: bytes, styles: runs)
+                    }
             }
         }
-        guard status == StorageStatus.ok, written == count, textWritten == textLength, stylesWritten == styleCount else {
-            return nil
-        }
-        return values.map { NativeOutlineItem($0, text: text, styles: styles) }
+        return status == StorageStatus.ok ? result : nil
     }
 
     /// 换一份查询。空串留下一份 0 个匹配的状态；`nil` 收掉搜索与高亮。
@@ -1740,54 +1710,28 @@ final class StorageBridge {
         return NativeCommandResult(result)
     }
 
-    /// 当前查询的全部结果行，按文档顺序。与大纲同一个两遍协议。
+    /// 当前查询的全部结果行，按文档顺序。一次构建，同步转换为自有值。
     var searchMatchesIfAvailable: [NativeSearchMatch]? {
         let revision = self.revision
-        var count = 0
-        var textLength = 0
-        let countStatus = yu_storage_session_search_matches(
-            handle,
-            revision,
-            nil,
-            0,
-            &count,
-            nil,
-            0,
-            &textLength
-        )
-        guard countStatus == StorageStatus.ok else { return nil }
-        guard count > 0 else { return [] }
-
-        var values = Array(repeating: YuStorageSearchMatch(), count: count)
-        var text = [UInt8](repeating: 0, count: textLength)
-        var written = 0
-        var textWritten = 0
-        let status = values.withUnsafeMutableBufferPointer { buffer in
-            text.withUnsafeMutableBufferPointer { textBuffer in
-                yu_storage_session_search_matches(
-                    handle,
-                    revision,
-                    buffer.baseAddress,
-                    buffer.count,
-                    &written,
-                    textBuffer.baseAddress,
-                    textBuffer.count,
-                    &textWritten
-                )
+        var result: [NativeSearchMatch]?
+        let status = withUnsafeMutablePointer(to: &result) { output in
+            yu_storage_session_visit_search_matches(handle, revision, UnsafeMutableRawPointer(output)) {
+                context, items, count, text, textLength in
+                guard let context else { return }
+                let bytes = UnsafeBufferPointer(start: text, count: textLength)
+                var previous: (offset: UInt64, length: UInt64)?
+                var label = ""
+                context.assumingMemoryBound(to: Optional<[NativeSearchMatch]>.self).pointee =
+                    UnsafeBufferPointer(start: items, count: count).map { value in
+                        if previous?.offset != value.display_utf8_offset || previous?.length != value.display_utf8_length {
+                            label = decodePanelText(bytes, offset: value.display_utf8_offset, length: value.display_utf8_length)
+                            previous = (value.display_utf8_offset, value.display_utf8_length)
+                        }
+                        return NativeSearchMatch(value, label: label)
+                    }
             }
         }
-        guard status == StorageStatus.ok, written == count, textWritten == textLength else {
-            return nil
-        }
-        var previous: (offset: UInt64, length: UInt64)?
-        var label = ""
-        return values.map { value in
-            if previous?.offset != value.display_utf8_offset || previous?.length != value.display_utf8_length {
-                label = decodePanelText(text, offset: value.display_utf8_offset, length: value.display_utf8_length)
-                previous = (value.display_utf8_offset, value.display_utf8_length)
-            }
-            return NativeSearchMatch(value, label: label)
-        }
+        return status == StorageStatus.ok ? result : nil
     }
 
     func accessibilityLineRange(
