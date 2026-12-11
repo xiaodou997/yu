@@ -264,12 +264,11 @@ impl SearchResults {
     pub fn build(document: &mut EditorDocument) -> Result<Self, PanelError> {
         let snapshot = document.snapshot();
         let revision = snapshot.revision();
-        let hits: Vec<TextRange> = document
-            .search()
-            .map_or_else(Vec::new, |state| state.matches().to_vec());
+        let search = document.search_snapshot();
+        let hits = search.as_ref().map_or(&[][..], |state| state.matches());
 
-        let mut rows = Vec::with_capacity(hits.len());
-        for hit in hits {
+        let mut rows: Vec<SearchRow> = Vec::with_capacity(hits.len());
+        for &hit in hits {
             let block = document
                 .block_index_for_source(hit.start())
                 .ok_or(PanelError::OrphanMatch(hit))?;
@@ -280,13 +279,22 @@ impl SearchResults {
                 .map(yu_markdown::Block::range)
                 .ok_or(PanelError::OrphanMatch(hit))?;
             let context = context_range(&snapshot, hit, block_range)?;
-            let raw = visible_source(document, &snapshot, block, context)?;
+            // Consecutive hits can share a displayed line, never a target.
+            let label = if let Some(previous) = rows
+                .last()
+                .filter(|row| row.block == block && row.context == context)
+            {
+                previous.label.clone()
+            } else {
+                let raw = visible_source(document, &snapshot, block, context)?;
+                fold_lines(raw.trim())
+            };
             rows.push(SearchRow {
                 hit,
                 block,
                 block_range,
                 context,
-                label: fold_lines(raw.trim()),
+                label,
             });
         }
 
@@ -361,10 +369,14 @@ pub(crate) fn fold_lines(raw: &str) -> String {
     if !raw.contains(is_line_break) {
         return raw.to_owned();
     }
-    fold_styled_lines(raw.chars().map(|c| (c, TextStyle::Plain)).collect())
-        .into_iter()
-        .map(|(c, _)| c)
-        .collect()
+    let mut output = String::new();
+    for line in raw.split(is_line_break).map(str::trim).filter(|line| !line.is_empty()) {
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(line);
+    }
+    output
 }
 
 fn fold_styled_lines(chars: Vec<(char, TextStyle)>) -> Vec<(char, TextStyle)> {
@@ -464,6 +476,11 @@ mod tests {
     #[test]
     fn folding_covers_the_other_unicode_line_breaks() {
         assert_eq!(fold_lines("a\u{2028}b\u{85}c"), "a b c");
+        assert_eq!(
+            fold_lines(" \r\n\u{2003}羽🙂\t\u{0B}\u{0C}  甲\u{2029} "),
+            "羽🙂 甲"
+        );
+        assert_eq!(fold_lines("\u{85}\n\t"), "");
     }
 
     /// 上下文是「命中所在的那一行」，含它末尾那个 LF——收尾的 trim 会去掉它。

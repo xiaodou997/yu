@@ -472,7 +472,7 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
             self?.textView.navigateToOutlineItem(item)
         }
         searchPanel.onQueryChange = { [weak self] query in
-            self?.applySearchQuery(query)
+            _ = self?.applySearchQuery(query)
         }
         searchPanel.onReplace = { [weak self] replacement, all in
             self?.replaceFromSearch(replacement, all: all)
@@ -666,12 +666,13 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
     ///
     /// 高亮不用平台做任何事——它是场景里的图元，而帧身份带着
     /// `search_generation`，所以一次重提交就够了。
-    private func applySearchQuery(_ query: String) {
-        guard bridge.setSearchQuery(query, matchCase: searchPanel.matchCase, wholeWords: searchPanel.wholeWords) else { return }
+    private func applySearchQuery(_ query: String) -> Bool {
+        guard bridge.setSearchQuery(query, matchCase: searchPanel.matchCase, wholeWords: searchPanel.wholeWords) else { return false }
         searchQuery = query
         searchRevision = nil
         refreshSearch()
         scheduleVisualSubmit()
+        return true
     }
 
     /// 结果列表是一份跟着 (Revision, 查询) 走的派生视图。
@@ -725,7 +726,8 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         guard !bridge.composition.active else { return }
         do {
             let changed = try textView.replaceSearch(with: replacement, all: all)
-            refreshSearch(force: true)
+            // A successful edit already refreshes through onDocumentChange.
+            refreshSearch(force: !changed)
             if !all {
                 let next: NSRange?
                 if changed, let matches = bridge.searchMatchesIfAvailable {
@@ -800,8 +802,9 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         } else {
             // The field retains its text when closed; restore the matching state
             // as well so reopening does not show a query with no live results.
-            applySearchQuery(searchPanel.query)
-            refreshSearch(force: true)
+            // Retry an unavailable result, but do not rebuild a published list.
+            let applied = applySearchQuery(searchPanel.query)
+            refreshSearch(force: !applied)
             view.window?.makeFirstResponder(searchPanel.focusTarget)
         }
         updateSidebarVisibility()

@@ -240,7 +240,10 @@ fn a_search_row_drops_the_inline_syntax_of_its_line() {
 /// 「按行去重」会让第二处点不到——不报错，只是少一条。
 #[test]
 fn two_hits_on_one_line_are_two_rows() {
-    let (_, results) = results(SEARCH_SOURCE, "标记");
+    let mut document = EditorDocument::new(SEARCH_SOURCE);
+    document.set_search_query("标记");
+    let before = document.decoration_cache_stats();
+    let results = SearchResults::build(&mut document).expect("搜索结果");
     let same_line: Vec<_> = results
         .rows()
         .iter()
@@ -249,6 +252,13 @@ fn two_hits_on_one_line_are_two_rows() {
     assert_eq!(same_line.len(), 2);
     assert_ne!(same_line[0].hit(), same_line[1].hit());
     assert_eq!(same_line[0].context(), same_line[1].context());
+    assert_eq!(same_line[0].label(), same_line[1].label());
+    let after = document.decoration_cache_stats();
+    assert_eq!(
+        after.builds() - before.builds() + after.hits() - before.hits(),
+        4,
+        "five hits in four contexts require four decoration lookups"
+    );
 }
 
 /// 上下文必须**落在块里**、并且**盖住命中**。

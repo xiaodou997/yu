@@ -550,6 +550,11 @@ impl LayoutContext {
         self.search.as_deref()
     }
 
+    /// Pin the immutable matches while the panel borrows mutable decoration state.
+    pub(crate) fn search_snapshot(&self) -> Option<Arc<SearchState>> {
+        self.search.clone()
+    }
+
     /// 查询换过几次。
     ///
     /// **帧身份必须带上它。** 改查询不推进 Revision、不改几何、也不改选区，
