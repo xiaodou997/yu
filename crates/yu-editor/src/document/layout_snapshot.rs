@@ -175,7 +175,6 @@ fn container_geometry(
 pub struct LayoutSnapshot {
     id: u64,
     pub(super) measurements: LayoutMeasurements,
-    source: TextSnapshot,
     viewport: ViewportSnapshot,
     blocks: Arc<[SnapshotBlock]>,
     containers: Arc<[SnapshotContainer]>,
@@ -235,7 +234,6 @@ impl LayoutSnapshot {
             containers,
             id: NEXT_GEOMETRY.fetch_add(1, Ordering::Relaxed),
             measurements: context.measurements(),
-            source: context.snapshot(),
             viewport,
             blocks,
             resource_geometry_version: context.resource_geometry_version,
@@ -249,10 +247,10 @@ impl LayoutSnapshot {
         self.resource_geometry_version
     }
     pub fn revision(&self) -> Revision {
-        self.source.revision()
+        self.source().revision()
     }
     pub fn source(&self) -> &TextSnapshot {
-        &self.source
+        &self.measurements.source
     }
     pub fn config(&self) -> LayoutConfig {
         self.measurements.viewport.config().layout()
@@ -271,7 +269,7 @@ impl LayoutSnapshot {
         &self.blocks
     }
     pub fn content_height(&self) -> f32 {
-        if self.source.is_empty() && self.blocks.is_empty() {
+        if self.source().is_empty() && self.blocks.is_empty() {
             self.config().line_height()
         } else {
             self.viewport.content_height()
@@ -369,7 +367,7 @@ impl LayoutSnapshot {
                 span.scroll_y().min(self.content_height()) >= first.metadata.y()
                     && bottom <= last.metadata.y() + last.metadata.height()
             }
-            _ => self.source.is_empty(),
+            _ => self.source().is_empty(),
         }
     }
     pub(super) fn table_resize(&self) -> Option<TableResizeCommit> {
@@ -467,7 +465,7 @@ impl LayoutContext {
         if !self.accepts_layout_snapshot(snapshot) {
             return false;
         }
-        if !self.adopt_measurements(snapshot.measurements.clone()) {
+        if !self.adopt_measurements(&snapshot.measurements) {
             return false;
         }
         snapshot.blocks().iter().all(|block| {
@@ -480,7 +478,7 @@ impl LayoutContext {
         if !self.accepts_layout_snapshot(&snapshot) {
             return false;
         }
-        let adopted = self.adopt_measurements(snapshot.measurements.clone());
+        let adopted = self.adopt_measurements(&snapshot.measurements);
         if adopted {
             self.layout_snapshot = Some(snapshot);
         }

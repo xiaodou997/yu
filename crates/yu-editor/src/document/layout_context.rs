@@ -49,29 +49,23 @@ pub struct EditorRenderSnapshot {
     table_widths: Arc<Vec<super::table_widths::SavedTableWidths>>,
     layout_snapshot: Option<Arc<LayoutSnapshot>>,
     resource_geometry_version: u64,
-    embedded_sizes: Option<Arc<(Revision, Vec<ImageSize>)>>,
-    forced_sources: Option<Arc<(Revision, Vec<TextRange>)>>,
-    identity: Arc<()>,
-    source: TextSnapshot,
     markdown: Arc<MarkdownDocument>,
-    layouts: LayoutCache,
-    viewport: ViewportLayout,
-    selections: Selections,
-    composition: Option<CompositionOverlay>,
+    measurements: LayoutMeasurements,
     search: Option<Arc<SearchState>>,
     search_generation: u64,
     spelling: Option<Arc<(Revision, Vec<TextRange>)>>,
     spelling_generation: u64,
 }
 
-/// Owned block heights used by one prepared frame, with no shaper or mutable
-/// editor attached. Only the originating document/visual state may adopt it.
+/// Source-bound geometry inputs and caches shared by render capture and frame
+/// publication. No shaper, mutable source buffer or edit history is attached.
+/// Only the originating document/visual state may adopt these measurements.
 #[derive(Clone, Debug)]
 pub(super) struct LayoutMeasurements {
     embedded_sizes: Option<Arc<(Revision, Vec<ImageSize>)>>,
     forced_sources: Option<Arc<(Revision, Vec<TextRange>)>>,
     identity: Arc<()>,
-    revision: Revision,
+    pub(super) source: TextSnapshot,
     pub(super) viewport: ViewportLayout,
     layouts: LayoutCache,
     selections: Selections,
@@ -81,7 +75,7 @@ pub(super) struct LayoutMeasurements {
 impl EditorRenderSnapshot {
     #[must_use]
     pub fn revision(&self) -> Revision {
-        self.source.revision()
+        self.measurements.source.revision()
     }
 
     #[must_use]
@@ -91,23 +85,23 @@ impl EditorRenderSnapshot {
             table_widths: self.table_widths,
             layout_snapshot: self.layout_snapshot,
             resource_geometry_version: self.resource_geometry_version,
-            embedded_sizes: self.embedded_sizes.clone(),
-            render_identity: self.identity,
-            source: self.source,
+            embedded_sizes: self.measurements.embedded_sizes,
+            render_identity: self.measurements.identity,
+            source: self.measurements.source,
             markdown: self.markdown,
-            viewport: self.viewport,
-            selections: self.selections,
-            composition: self.composition,
+            viewport: self.measurements.viewport,
+            selections: self.measurements.selections,
+            composition: self.measurements.composition,
             decorations: {
                 let mut decorations = DecorationCache::default();
-                decorations.set_forced_sources(self.forced_sources.clone());
+                decorations.set_forced_sources(self.measurements.forced_sources);
                 decorations.toc = self.toc;
                 decorations
             },
-            layouts: self.layouts,
+            layouts: self.measurements.layouts,
             search: self.search,
             search_generation: self.search_generation,
-            spelling: self.spelling.clone(),
+            spelling: self.spelling,
             spelling_generation: self.spelling_generation,
         }
     }
@@ -118,8 +112,8 @@ impl EditorRenderSnapshot {
                 document,
                 self.spelling.clone(),
                 self.spelling_generation,
-                self.layouts.clone(),
-                self.viewport.clone(),
+                self.measurements.layouts.clone(),
+                self.measurements.viewport.clone(),
             );
         }
     }
@@ -132,8 +126,8 @@ impl EditorRenderSnapshot {
                 document,
                 self.spelling,
                 self.spelling_generation,
-                self.layouts,
-                self.viewport,
+                self.measurements.layouts,
+                self.measurements.viewport,
             );
         }
     }
@@ -160,16 +154,10 @@ impl EditorRenderSnapshot {
     /// retaining the expensive source layout state.
     #[must_use]
     pub fn can_reuse_layout_context(&self, document: &LayoutContext) -> bool {
-        Arc::ptr_eq(&self.identity, &document.render_identity)
-            && self.revision() == document.revision()
-            && self.viewport.config() == document.viewport_config()
-            && self.selections == document.selections
-            && self.composition == document.composition
+        document.accepts_measurements(&self.measurements)
             && self.search == document.search
             && self.search_generation == document.search_generation
             && self.resource_geometry_version == document.resource_geometry_version
-            && self.embedded_sizes == document.embedded_sizes
-            && self.forced_sources == document.decorations.forced_sources()
     }
 }
 
@@ -357,15 +345,8 @@ impl LayoutContext {
             table_widths: Arc::clone(&self.table_widths),
             layout_snapshot: self.layout_snapshot.clone(),
             resource_geometry_version: self.resource_geometry_version,
-            embedded_sizes: self.embedded_sizes.clone(),
-            forced_sources: self.decorations.forced_sources(),
-            identity: Arc::clone(&self.render_identity),
-            source: self.snapshot(),
             markdown: Arc::clone(&self.markdown),
-            layouts: self.layouts.clone(),
-            viewport: self.viewport.clone(),
-            selections: self.selections.clone(),
-            composition: self.composition.clone(),
+            measurements: self.measurements(),
             search: self.search.clone(),
             search_generation: self.search_generation,
             spelling: self.spelling.clone(),
@@ -373,15 +354,15 @@ impl LayoutContext {
         }
     }
 
-    /// Copies only the numerical layout state for a publication while keeping
-    /// this worker-owned document alive for the next scroll request.
+    /// Capture the source identity and numerical layout state for a render
+    /// request or publication without copying the mutable editor.
     #[must_use]
     pub(super) fn measurements(&self) -> LayoutMeasurements {
         LayoutMeasurements {
             embedded_sizes: self.embedded_sizes.clone(),
             forced_sources: self.decorations.forced_sources(),
             identity: Arc::clone(&self.render_identity),
-            revision: self.source.revision(),
+            source: self.snapshot(),
             viewport: self.viewport.clone(),
             layouts: self.layouts.clone(),
             selections: self.selections.clone(),
@@ -394,7 +375,7 @@ impl LayoutContext {
     #[must_use]
     pub(super) fn accepts_measurements(&self, layout: &LayoutMeasurements) -> bool {
         Arc::ptr_eq(&self.render_identity, &layout.identity)
-            && self.revision() == layout.revision
+            && self.revision() == layout.source.revision()
             && self.viewport_config() == layout.viewport.config()
             && self.selections == layout.selections
             && self.composition == layout.composition
@@ -405,17 +386,17 @@ impl LayoutContext {
     /// Adopt revision-bound native paragraph geometry and numerical block heights.
     /// Faces are process-stable; no native layout objects or edit history cross.
     #[must_use]
-    pub(super) fn adopt_measurements(&mut self, layout: LayoutMeasurements) -> bool {
-        if !self.accepts_measurements(&layout) {
+    pub(super) fn adopt_measurements(&mut self, layout: &LayoutMeasurements) -> bool {
+        if !self.accepts_measurements(layout) {
             return false;
         }
         self.layout_snapshot = None;
-        let mut merged = layout.viewport;
+        let mut merged = layout.viewport.clone();
         if merged.merge_missing(&self.viewport).is_err() {
             return false;
         }
         self.viewport = merged;
-        self.layouts.adopt_snapshot(layout.layouts);
+        self.layouts.adopt_snapshot(layout.layouts.clone());
         true
     }
 

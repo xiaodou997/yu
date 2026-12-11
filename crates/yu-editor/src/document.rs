@@ -6544,7 +6544,7 @@ prefix **羽🙂** suffix
             .expect("valid render snapshot fixture");
         assert!(measured.caret().y() > expected.caret().y());
         let owner_builds = owner.layout_cache_stats().builds();
-        assert!(owner.adopt_measurements(worker.measurements()));
+        assert!(owner.adopt_measurements(&worker.measurements()));
         assert_eq!(
             owner.layout_cache_stats().builds(),
             owner_builds,
@@ -6675,7 +6675,7 @@ prefix **羽🙂** suffix
         owner
             .layout_snapshot_for_source(second, &WideShaper)
             .expect("owner second");
-        assert!(owner.adopt_measurements(worker.measurements()));
+        assert!(owner.adopt_measurements(&worker.measurements()));
         assert_eq!(
             owner.viewport_stats().measured(),
             3,
@@ -6764,7 +6764,7 @@ prefix **羽🙂** suffix
             .capture_render_snapshot()
             .into_layout_context()
             .measurements();
-        assert!(!owner.adopt_measurements(foreign));
+        assert!(!owner.adopt_measurements(&foreign));
         assert_eq!(owner.viewport_stats(), before);
         let original_selection = owner.selection();
         owner
@@ -6777,14 +6777,14 @@ prefix **羽🙂** suffix
                 .expect("valid render snapshot fixture"),
             )
             .expect("valid render snapshot fixture");
-        assert!(!owner.adopt_measurements(layout.clone()));
+        assert!(!owner.adopt_measurements(&layout));
         owner
             .set_selection(original_selection)
             .expect("valid render snapshot fixture");
         owner
             .begin_composition(source_range(0, 0), "preedit", utf16_range(0, 0))
             .expect("valid render snapshot fixture");
-        assert!(!owner.adopt_measurements(layout.clone()));
+        assert!(!owner.adopt_measurements(&layout));
         assert!(owner.cancel_composition());
         let config = owner.viewport_config();
         owner
@@ -6794,14 +6794,14 @@ prefix **羽🙂** suffix
                 0.0,
             ))
             .expect("valid render snapshot fixture");
-        assert!(!owner.adopt_measurements(layout.clone()));
+        assert!(!owner.adopt_measurements(&layout));
         owner
             .set_viewport_config(config)
             .expect("valid render snapshot fixture");
         owner
             .execute(EditorCommand::insert_text("changed"))
             .expect("valid render snapshot fixture");
-        assert!(!owner.adopt_measurements(layout.clone()));
+        assert!(!owner.adopt_measurements(&layout));
         owner
             .reset_source("alpha beta")
             .expect("valid render snapshot fixture");
@@ -6809,7 +6809,7 @@ prefix **羽🙂** suffix
             .set_selection(original_selection)
             .expect("valid render snapshot fixture");
         assert!(
-            !owner.adopt_measurements(layout),
+            !owner.adopt_measurements(&layout),
             "reset to Revision::INITIAL must invalidate old source identity"
         );
     }
@@ -6876,7 +6876,7 @@ prefix **羽🙂** suffix
             old.search().expect("old search").matches(),
             &[source_range(4, 10)]
         );
-        assert!(!document.adopt_measurements(old.measurements()));
+        assert!(!document.adopt_measurements(&old.measurements()));
         assert_eq!(document.snapshot().as_str(), "needle new needle");
         assert_eq!(document.history_stats().undo_entries(), 0);
     }
