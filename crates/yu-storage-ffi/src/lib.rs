@@ -2195,31 +2195,52 @@ fn read_utf8<'a>(pointer: *const u8, length: usize) -> Result<&'a str, i32> {
     std::str::from_utf8(bytes).map_err(|_| YU_STORAGE_INVALID_UTF8)
 }
 
-fn write_bytes(bytes: &[u8], output: *mut u8, capacity: usize, written: *mut usize) -> i32 {
+// Single-buffer ABI: publish the required count even on a capacity error.
+// Empty payloads succeed without dereferencing the output pointer.
+fn prepare_counted_output<T>(
+    output: *mut T,
+    capacity: usize,
+    written: *mut usize,
+    required: usize,
+) -> Result<bool, i32> {
     if written.is_null() {
-        return YU_STORAGE_NULL_POINTER;
+        return Err(YU_STORAGE_NULL_POINTER);
     }
     // SAFETY: `written` is a caller-owned output pointer checked above.
-    unsafe { *written = bytes.len() };
-    if bytes.is_empty() {
-        return YU_STORAGE_OK;
+    unsafe { *written = required };
+    if required == 0 {
+        return Ok(false);
     }
     // A null output with zero capacity is the ABI's length-query form. This
     // lets native callers size an owned snapshot without requiring a dummy
     // allocation or exposing Rust storage across the boundary.
     if output.is_null() {
         return if capacity == 0 {
-            YU_STORAGE_OK
+            Ok(false)
         } else {
-            YU_STORAGE_NULL_POINTER
+            Err(YU_STORAGE_NULL_POINTER)
         };
     }
-    if capacity < bytes.len() {
-        return YU_STORAGE_BUFFER_TOO_SMALL;
+    if capacity < required {
+        return Err(YU_STORAGE_BUFFER_TOO_SMALL);
     }
-    // SAFETY: capacity was checked against the source length.
-    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+    Ok(true)
+}
+
+fn write_items<T: Copy>(items: &[T], output: *mut T, capacity: usize, written: *mut usize) -> i32 {
+    match prepare_counted_output(output, capacity, written, items.len()) {
+        Ok(true) => {}
+        Ok(false) => return YU_STORAGE_OK,
+        Err(status) => return status,
+    }
+    // SAFETY: capacity and non-null output were checked for the caller's
+    // writable storage; empty slices and count-only calls returned above.
+    unsafe { ptr::copy_nonoverlapping(items.as_ptr(), output, items.len()) };
     YU_STORAGE_OK
+}
+
+fn write_bytes(bytes: &[u8], output: *mut u8, capacity: usize, written: *mut usize) -> i32 {
+    write_items(bytes, output, capacity, written)
 }
 
 fn status_from_error(error: StorageError) -> i32 {
@@ -2492,23 +2513,10 @@ fn write_accessibility_nodes_v2(
     capacity: usize,
     written: *mut usize,
 ) -> i32 {
-    if written.is_null() {
-        return YU_STORAGE_NULL_POINTER;
-    }
-    // SAFETY: `written` is a caller-owned output pointer checked above.
-    unsafe { *written = nodes.len() };
-    if nodes.is_empty() {
-        return YU_STORAGE_OK;
-    }
-    if output.is_null() {
-        return if capacity == 0 {
-            YU_STORAGE_OK
-        } else {
-            YU_STORAGE_NULL_POINTER
-        };
-    }
-    if capacity < nodes.len() {
-        return YU_STORAGE_BUFFER_TOO_SMALL;
+    match prepare_counted_output(output, capacity, written, nodes.len()) {
+        Ok(true) => {}
+        Ok(false) => return YU_STORAGE_OK,
+        Err(status) => return status,
     }
     let converted = nodes
         .iter()
@@ -2920,20 +2928,10 @@ fn write_snapshot_range(
         Err(_) => return YU_STORAGE_INVALID_SELECTION,
     };
     let required = end.saturating_sub(start);
-    // SAFETY: `written` was checked above and belongs to the caller.
-    unsafe { *written = required };
-    if required == 0 {
-        return YU_STORAGE_OK;
-    }
-    if output.is_null() {
-        return if capacity == 0 {
-            YU_STORAGE_OK
-        } else {
-            YU_STORAGE_NULL_POINTER
-        };
-    }
-    if capacity < required {
-        return YU_STORAGE_BUFFER_TOO_SMALL;
+    match prepare_counted_output(output, capacity, written, required) {
+        Ok(true) => {}
+        Ok(false) => return YU_STORAGE_OK,
+        Err(status) => return status,
     }
     let mut copied = 0_usize;
     let mut chunks = match snapshot.chunk_cursor(range.start()) {
@@ -6512,17 +6510,7 @@ pub unsafe extern "C" fn yu_storage_session_code_block_controls(
                 copy_height: copy.height(),
             });
         }
-        unsafe { *written = encoded.len() };
-        if capacity == 0 && controls.is_null() {
-            return YU_STORAGE_OK;
-        }
-        if encoded.len() > capacity {
-            return YU_STORAGE_BUFFER_TOO_SMALL;
-        }
-        if !encoded.is_empty() {
-            unsafe { ptr::copy_nonoverlapping(encoded.as_ptr(), controls, encoded.len()) };
-        }
-        YU_STORAGE_OK
+        write_items(&encoded, controls, capacity, written)
     }
 }
 
@@ -7246,17 +7234,7 @@ pub unsafe extern "C" fn yu_storage_session_table_resize_accessibility_dividers(
                 Ok(value) => value,
                 Err(status) => return status,
             };
-            unsafe { *written = encoded.len() };
-            if capacity == 0 && dividers.is_null() {
-                return YU_STORAGE_OK;
-            }
-            if encoded.len() > capacity {
-                return YU_STORAGE_BUFFER_TOO_SMALL;
-            }
-            if !encoded.is_empty() {
-                unsafe { ptr::copy_nonoverlapping(encoded.as_ptr(), dividers, encoded.len()) };
-            }
-            return YU_STORAGE_OK;
+            return write_items(&encoded, dividers, capacity, written);
         }
         if std::env::var_os("YU_RENDER_TIMING").is_some() {
             println!("yu-render-metric event=ax_layout_fallback");
@@ -7314,19 +7292,7 @@ pub unsafe extern "C" fn yu_storage_session_table_resize_accessibility_dividers(
             encoded.extend(metadata);
         }
 
-        // SAFETY: `written` was checked for null and belongs to the caller.
-        unsafe { *written = encoded.len() };
-        if capacity == 0 && dividers.is_null() {
-            return YU_STORAGE_OK;
-        }
-        if encoded.len() > capacity {
-            return YU_STORAGE_BUFFER_TOO_SMALL;
-        }
-        if !encoded.is_empty() {
-            // SAFETY: capacity was checked against the encoded count.
-            unsafe { ptr::copy_nonoverlapping(encoded.as_ptr(), dividers, encoded.len()) };
-        }
-        YU_STORAGE_OK
+        write_items(&encoded, dividers, capacity, written)
     }
 }
 
