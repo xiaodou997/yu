@@ -966,6 +966,7 @@ pub struct YuStorageSearchMatch {
     pub start_utf16: u64,
     pub end_utf16: u64,
     /// 面板上显示的那一行文字，在同一次调用拷出的 UTF-8 缓冲里的位置。
+    /// 多个命中可以引用同一个文本区间。
     pub display_utf8_offset: u64,
     pub display_utf8_length: u64,
 }
@@ -2715,9 +2716,17 @@ fn search_rows_output(
         .map_err(|error| panel_status(&error))?;
     let mut items = Vec::with_capacity(results.rows().len());
     let mut text = String::new();
+    let mut previous_label: Option<&str> = None;
+    let mut display = (0, 0);
     for row in results.rows() {
         let (start_utf16, end_utf16) = source_utf16_range(&snapshot, row.hit())?;
-        let (display_utf8_offset, display_utf8_length) = push_display(&mut text, row.label());
+        let label = row.label();
+        // Shared immutable labels need only one byte range in the payload.
+        if !previous_label.is_some_and(|previous| ptr::eq(previous, label)) {
+            display = push_display(&mut text, label);
+            previous_label = Some(label);
+        }
+        let (display_utf8_offset, display_utf8_length) = display;
         items.push(YuStorageSearchMatch {
             revision,
             start_utf16,
@@ -17388,7 +17397,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("yu-storage-ffi-search-{id}.md"));
         // 🙂 让字节偏移与 UTF-16 偏移分开：`目标` 在字节里从 9 起，在 UTF-16
         // 里从 5 起。
-        let source = "# 🙂 目标\n\n段落里也有**目标**。\n";
+        let source = "# 🙂 目标\n\n段落里也有**目标**，还有目标。\n\n目标\n";
         fs::write(&path, source).expect("fixture");
         let path_bytes = path.to_string_lossy().as_bytes().to_vec();
         let mut raw = ptr::null_mut();
@@ -17447,8 +17456,8 @@ mod tests {
             unsafe { yu_storage_session_set_search_query(raw, query.as_ptr(), query.len()) },
             YU_STORAGE_OK
         );
-        let (hits, text) = matches(0).expect("两处命中");
-        assert_eq!(hits.len(), 2);
+        let (hits, text) = matches(0).expect("四处命中");
+        assert_eq!(hits.len(), 4);
         let display = |hit: &YuStorageSearchMatch| {
             let start = usize::try_from(hit.display_utf8_offset).expect("偏移放得进 usize");
             let end = start + usize::try_from(hit.display_utf8_length).expect("长度放得进 usize");
@@ -17460,7 +17469,15 @@ mod tests {
         assert_eq!(display(&hits[0]), "🙂 目标", "标题那一行");
         // 第二处在段落里，行尾的换行被收掉，`**` 被剥掉。
         assert!(hits[1].start_utf16 > hits[0].end_utf16);
-        assert_eq!(display(&hits[1]), "段落里也有目标。");
+        assert_eq!(display(&hits[1]), "段落里也有目标，还有目标。");
+        assert_eq!(display(&hits[2]), display(&hits[1]));
+        assert!(hits[2].start_utf16 > hits[1].end_utf16);
+        assert_eq!(
+            (hits[1].display_utf8_offset, hits[1].display_utf8_length),
+            (hits[2].display_utf8_offset, hits[2].display_utf8_length)
+        );
+        assert_eq!(display(&hits[3]), "目标");
+        assert_eq!(text, "🙂 目标段落里也有目标，还有目标。目标");
 
         // 条目数组小了要拒绝，不能拷半份出去。
         let mut short = vec![YuStorageSearchMatch::default(); 1];
@@ -17506,7 +17523,7 @@ mod tests {
         );
         assert_eq!(matches(0), Err(YU_STORAGE_STALE_REVISION), "旧 Revision");
         let (shifted, _) = matches(result.revision).expect("编辑之后");
-        assert_eq!(shifted.len(), 2, "编辑没有丢掉命中");
+        assert_eq!(shifted.len(), 4, "编辑没有丢掉命中");
         assert_eq!(
             (shifted[0].start_utf16, shifted[0].end_utf16),
             (6, 8),

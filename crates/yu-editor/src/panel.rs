@@ -23,6 +23,7 @@
 //! 隐藏区间的那一步拒绝，于是那一行**悄悄**带回语法标记）。用例照这个分工写。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::VisualText;
 use crate::marks::{Mark, flatten_composed};
@@ -215,7 +216,7 @@ pub struct SearchRow {
     block: usize,
     block_range: TextRange,
     context: TextRange,
-    label: String,
+    label: Arc<str>,
 }
 
 impl SearchRow {
@@ -287,7 +288,7 @@ impl SearchResults {
                 previous.label.clone()
             } else {
                 let raw = visible_source(document, &snapshot, block, context)?;
-                fold_lines(raw.trim())
+                Arc::from(fold_lines(raw.trim()))
             };
             rows.push(SearchRow {
                 hit,

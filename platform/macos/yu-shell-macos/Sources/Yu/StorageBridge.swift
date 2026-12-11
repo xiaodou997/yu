@@ -687,17 +687,13 @@ struct NativeSearchMatch: Equatable {
     /// 面板上显示的那一行文字。
     let label: String
 
-    init(_ value: YuStorageSearchMatch, text: [UInt8]) {
+    init(_ value: YuStorageSearchMatch, label: String) {
         revision = value.revision
         range = NSRange(
             location: Int(value.start_utf16),
             length: Int(value.end_utf16 - value.start_utf16)
         )
-        label = decodePanelText(
-            text,
-            offset: value.display_utf8_offset,
-            length: value.display_utf8_length
-        )
+        self.label = label
     }
 }
 
@@ -1783,7 +1779,15 @@ final class StorageBridge {
         guard status == StorageStatus.ok, written == count, textWritten == textLength else {
             return nil
         }
-        return values.map { NativeSearchMatch($0, text: text) }
+        var previous: (offset: UInt64, length: UInt64)?
+        var label = ""
+        return values.map { value in
+            if previous?.offset != value.display_utf8_offset || previous?.length != value.display_utf8_length {
+                label = decodePanelText(text, offset: value.display_utf8_offset, length: value.display_utf8_length)
+                previous = (value.display_utf8_offset, value.display_utf8_length)
+            }
+            return NativeSearchMatch(value, label: label)
+        }
     }
 
     func accessibilityLineRange(

@@ -698,7 +698,8 @@ typedef struct YuStorageSearchMatch {
     uint64_t revision;
     uint64_t start_utf16;
     uint64_t end_utf16;
-    /* 面板上显示的那一行文字，在同一次调用拷出的 UTF-8 缓冲里的位置。 */
+    /* 面板上显示的那一行文字，在同一次调用拷出的 UTF-8 缓冲里的位置。
+     * 多个命中可以引用同一个文本区间。 */
     uint64_t display_utf8_offset;
     uint64_t display_utf8_length;
 } YuStorageSearchMatch;

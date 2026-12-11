@@ -253,6 +253,7 @@ fn two_hits_on_one_line_are_two_rows() {
     assert_ne!(same_line[0].hit(), same_line[1].hit());
     assert_eq!(same_line[0].context(), same_line[1].context());
     assert_eq!(same_line[0].label(), same_line[1].label());
+    assert!(std::ptr::eq(same_line[0].label(), same_line[1].label()));
     let after = document.decoration_cache_stats();
     assert_eq!(
         after.builds() - before.builds() + after.hits() - before.hits(),
