@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use yu_core::{Affinity, ByteOffset, Document, Rect, Revision, TextAnchor, TextRange};
 use yu_layout::{HeightIndex, HeightIndexError, LayoutConfig};
@@ -413,9 +413,10 @@ pub struct ViewportLayout {
     geometry_generation: u64,
     config: ViewportConfig,
     backend: LayoutBackend,
-    entries: Vec<ViewportEntry>,
+    // Captured viewports share immutable arrays until a measurement changes.
+    entries: Arc<Vec<ViewportEntry>>,
     measured_count: usize,
-    heights: HeightIndex,
+    heights: Arc<HeightIndex>,
     revision: Option<Revision>,
     // Only set after verifying every entry against this immutable projection.
     // Weak identity prevents address reuse without retaining old document data.
@@ -445,6 +446,7 @@ impl ViewportLayout {
         if self.revision != other.revision
             || self.config != other.config
             || self.backend != other.backend
+            || Arc::ptr_eq(&self.entries, &other.entries)
             || self.measured_count == self.entries.len()
             || other.measured_count == 0
         {
@@ -475,8 +477,10 @@ impl ViewportLayout {
     pub(crate) fn reconfigure(&mut self, config: ViewportConfig) -> Result<(), ViewportError> {
         config.validate()?;
         if self.config.layout() != config.layout() {
-            for entry in &mut self.entries {
-                entry.measured = false;
+            if self.measured_count != 0 {
+                for entry in Arc::make_mut(&mut self.entries) {
+                    entry.measured = false;
+                }
             }
             self.measured_count = 0;
             self.geometry_generation = self.geometry_generation.wrapping_add(1);
@@ -486,11 +490,11 @@ impl ViewportLayout {
     }
 
     pub(crate) fn invalidate_block_measurement(&mut self, index: usize) {
-        if let Some(entry) = self.entries.get_mut(index) {
+        if let Some(entry) = self.entries.get(index) {
             if entry.measured {
+                Arc::make_mut(&mut self.entries)[index].measured = false;
                 self.measured_count -= 1;
             }
-            entry.measured = false;
             self.geometry_generation = self.geometry_generation.wrapping_add(1);
         }
     }
@@ -516,9 +520,9 @@ impl ViewportLayout {
             geometry_generation: 0,
             config,
             backend: LayoutBackend::Metrics,
-            entries: Vec::new(),
+            entries: Arc::default(),
             measured_count: 0,
-            heights: HeightIndex::default(),
+            heights: Arc::default(),
             revision: None,
             projected_structure: None,
             remapped: 0,
@@ -556,7 +560,7 @@ impl ViewportLayout {
             return Ok(());
         }
         self.backend = backend;
-        for entry in &mut self.entries {
+        for entry in Arc::make_mut(&mut self.entries) {
             entry.height = self.config.estimated_block_height();
             entry.measured = false;
         }
@@ -641,16 +645,16 @@ impl ViewportLayout {
             .windows(2)
             .all(|entries| range_precedes_or_equal(entries[0].key.range, entries[1].key.range))
         {
-            return self.sync_ordered(markdown, old_entries, old_entry_count);
+            return self.sync_ordered(markdown, &old_entries, old_entry_count);
         }
 
-        self.sync_hashed(markdown, old_entries, old_entry_count)
+        self.sync_hashed(markdown, &old_entries, old_entry_count)
     }
 
     fn sync_ordered(
         &mut self,
         markdown: &MarkdownDocument,
-        old_entries: Vec<ViewportEntry>,
+        old_entries: &[ViewportEntry],
         old_entry_count: usize,
     ) -> Result<(), ViewportError> {
         let mut old_index = 0_usize;
@@ -697,12 +701,12 @@ impl ViewportLayout {
     fn sync_hashed(
         &mut self,
         markdown: &MarkdownDocument,
-        old_entries: Vec<ViewportEntry>,
+        old_entries: &[ViewportEntry],
         old_entry_count: usize,
     ) -> Result<(), ViewportError> {
         let mut old_by_key: HashMap<ViewportKey, Vec<ViewportEntry>> =
             HashMap::with_capacity(old_entries.len());
-        for entry in old_entries {
+        for &entry in old_entries {
             old_by_key.entry(entry.key).or_default().push(entry);
         }
         let mut reused = 0_usize;
@@ -742,7 +746,7 @@ impl ViewportLayout {
         self.invalidated = self
             .invalidated
             .saturating_add(old_entry_count.saturating_sub(reused) as u64);
-        self.entries = entries;
+        self.entries = Arc::new(entries);
         self.measured_count = measured;
         self.revision = Some(markdown.revision());
         self.rebuild_index()?;
@@ -781,7 +785,7 @@ impl ViewportLayout {
 
         let mut mapped = Vec::with_capacity(self.entries.len());
         let mut measured = 0_usize;
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             if changes
                 .changes()
                 .iter()
@@ -804,11 +808,11 @@ impl ViewportLayout {
             self.remapped = self.remapped.saturating_add(1);
         }
         self.projected_structure = None;
-        self.entries = mapped;
+        self.entries = Arc::new(mapped);
         self.measured_count = measured;
         self.revision = Some(changes.after());
         if !had_state {
-            self.heights = HeightIndex::default();
+            self.heights = Arc::default();
             return Ok(());
         }
         self.sync_entries(markdown, true)
@@ -818,9 +822,13 @@ impl ViewportLayout {
     pub fn clear(&mut self) {
         self.geometry_generation = self.geometry_generation.wrapping_add(1);
         self.invalidated = self.invalidated.saturating_add(self.entries.len() as u64);
-        self.entries.clear();
+        if let Some(entries) = Arc::get_mut(&mut self.entries) {
+            entries.clear();
+        } else {
+            self.entries = Arc::default();
+        }
         self.measured_count = 0;
-        self.heights = HeightIndex::default();
+        self.heights = Arc::default();
         self.revision = None;
         self.projected_structure = None;
     }
@@ -859,17 +867,29 @@ impl ViewportLayout {
                 height.to_bits(),
             )));
         }
-        let Some(entry) = self.entries.get_mut(index) else {
+        let Some(entry) = self.entries.get(index).copied() else {
             return Err(ViewportError::HeightIndex(HeightIndexError::OutOfBounds {
                 index,
                 len: self.entries.len(),
             }));
         };
+        let previous_height = self.heights.height(index).ok_or(HeightIndexError::OutOfBounds {
+            index,
+            len: self.heights.len(),
+        })?;
+        // Identical bits imply a zero Fenwick delta. Preserve signed-zero
+        // changes, and validate both indexes even on the no-write path.
+        if previous_height.to_bits() != height.to_bits() {
+            Arc::make_mut(&mut self.heights).set(index, height)?;
+        }
+        if entry.measured && entry.height.to_bits() == height.to_bits() {
+            return Ok(false);
+        }
         let changed = entry.height != height || !entry.measured;
-        self.heights.set(index, height)?;
         if !entry.measured {
             self.measured_count += 1;
         }
+        let entry = &mut Arc::make_mut(&mut self.entries)[index];
         entry.height = height;
         entry.measured = true;
         if changed {
@@ -926,7 +946,7 @@ impl ViewportLayout {
 
     fn rebuild_index(&mut self) -> Result<(), ViewportError> {
         self.geometry_generation = self.geometry_generation.wrapping_add(1);
-        self.heights = HeightIndex::new(self.entries.iter().map(|entry| entry.height))?;
+        self.heights = Arc::new(HeightIndex::new(self.entries.iter().map(|entry| entry.height))?);
         Ok(())
     }
 }
@@ -1145,7 +1165,7 @@ mod tests {
         assert!(suffix.measured);
         assert_eq!(suffix.height, 42.0);
         assert_eq!(
-            viewport.heights,
+            *viewport.heights,
             HeightIndex::new(viewport.entries.iter().map(|entry| entry.height)).expect("final index")
         );
     }
@@ -1173,7 +1193,7 @@ mod tests {
         assert_eq!(viewport.entries, entries);
         assert_eq!(viewport.geometry_generation(), generation.wrapping_add(1));
         assert_eq!(
-            viewport.heights,
+            *viewport.heights,
             HeightIndex::new(entries.iter().map(|entry| entry.height)).expect("mapped index")
         );
 
@@ -1186,6 +1206,73 @@ mod tests {
         assert_eq!(cold.geometry_generation(), 0);
         cold.sync(next).expect("first materialization");
         assert_keys_match(&cold, next);
+    }
+
+    #[test]
+    fn viewport_clone_shares_arrays_until_measurements_change() {
+        let document = parse("one\n\ntwo\n\nthree\n");
+        let mut viewport = ViewportLayout::default();
+        viewport.sync(&document).expect("sync");
+        viewport.set_block_height(0, 42.0).expect("first");
+        let snapshot = viewport.clone();
+        let generation = viewport.geometry_generation();
+        assert!(Arc::ptr_eq(&viewport.entries, &snapshot.entries));
+        assert!(Arc::ptr_eq(&viewport.heights, &snapshot.heights));
+
+        viewport.merge_missing(&snapshot).expect("identical merge");
+        assert!(!viewport.set_block_height(0, 42.0).expect("unchanged"));
+        assert!(viewport.set_block_height(0, f32::NAN).is_err());
+        assert!(viewport.set_block_height(viewport.entries.len(), 1.0).is_err());
+        assert_eq!(viewport.geometry_generation(), generation);
+        assert!(Arc::ptr_eq(&viewport.entries, &snapshot.entries));
+        assert!(Arc::ptr_eq(&viewport.heights, &snapshot.heights));
+
+        let last = viewport.entries.len() - 1;
+        let estimate = viewport.entries[last].height;
+        assert!(viewport.set_block_height(last, estimate).expect("confirm estimate"));
+        assert!(!Arc::ptr_eq(&viewport.entries, &snapshot.entries));
+        assert!(Arc::ptr_eq(&viewport.heights, &snapshot.heights));
+        assert_eq!(snapshot.stats().measured(), 1);
+        assert_eq!(viewport.stats().measured(), 2);
+        assert!(!snapshot.entries[last].measured);
+
+        assert!(viewport.set_block_height(last, 31.0).expect("new height"));
+        assert!(!Arc::ptr_eq(&viewport.heights, &snapshot.heights));
+        assert_eq!(snapshot.heights.height(last), Some(estimate));
+        assert_eq!(viewport.heights.height(last), Some(31.0));
+        assert_keys_match(&viewport, &document);
+
+        let measured = viewport.clone();
+        viewport.invalidate_block_measurement(last);
+        assert!(Arc::ptr_eq(&viewport.heights, &measured.heights));
+        assert!(measured.entries[last].measured);
+        assert!(!viewport.entries[last].measured);
+        viewport.clear();
+        assert!(viewport.entries.is_empty());
+        assert_eq!(measured.stats().measured(), 2);
+        assert_eq!(measured.heights.height(last), Some(31.0));
+    }
+
+    #[test]
+    fn identical_heights_preserve_generation_and_signed_zero_updates() {
+        let document = parse("one\n\ntwo\n");
+        let mut viewport = ViewportLayout::default();
+        viewport.sync(&document).expect("sync");
+        viewport.set_block_height(0, -0.0).expect("negative zero");
+        let snapshot = viewport.clone();
+        let generation = viewport.geometry_generation();
+        assert!(!viewport.set_block_height(0, -0.0).expect("same bits"));
+        assert!(Arc::ptr_eq(&viewport.entries, &snapshot.entries));
+        assert!(Arc::ptr_eq(&viewport.heights, &snapshot.heights));
+        assert!(!viewport.set_block_height(0, 0.0).expect("positive zero"));
+        assert_eq!(viewport.geometry_generation(), generation);
+        assert_eq!(viewport.entries[0].height.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(viewport.heights.height(0).unwrap().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(snapshot.entries[0].height.to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(snapshot.heights.height(0).unwrap().to_bits(), (-0.0_f32).to_bits());
+        let mut expected = snapshot.height_index().clone();
+        expected.set(0, 0.0).expect("direct index update");
+        assert_eq!(viewport.height_index(), &expected);
     }
 
     #[test]
