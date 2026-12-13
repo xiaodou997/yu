@@ -24,7 +24,7 @@
 use std::sync::Arc;
 use std::{error::Error, fmt};
 
-use yu_core::{Affinity, ByteOffset, Revision, TextAnchor, TextRange, VisualOffset, VisualRange};
+use yu_core::{ByteOffset, Revision, TextRange, VisualOffset, VisualRange};
 use yu_decoration::{Bias, DecorationSet};
 use yu_text::{ChangeSet, TextSnapshot};
 
@@ -534,11 +534,6 @@ fn offset_by(offset: VisualOffset, delta: i128) -> Result<VisualOffset, VisualTe
         .map_err(|_| VisualTextError::OffsetOverflow)
 }
 
-/// 一次编辑碰没碰到这段区间。**相接也算碰到。**
-fn touches(old: TextRange, range: TextRange) -> bool {
-    old.start() <= range.end() && old.end() >= range.start()
-}
-
 /// 一次编辑之后 `range` 还在不在，以及它整体挪了多少字节。
 ///
 /// `None` 表示编辑碰到了这段区间或它的边界。判据与 v1 一致：**相接也算
@@ -548,22 +543,13 @@ fn touches(old: TextRange, range: TextRange) -> bool {
 ///
 /// 锚点迁移失败，或平移量溢出。
 pub fn shift_for(range: TextRange, changes: &ChangeSet) -> Result<Option<i64>, VisualTextError> {
-    if changes
-        .changes()
-        .iter()
-        .any(|change| touches(change.old_range(), range))
-    {
-        return Ok(None);
-    }
-    let moved = changes
-        .map_anchor(TextAnchor::new(
-            changes.before(),
-            range.start(),
-            Affinity::Before,
-        ))
+    let Some(mapped) = changes
+        .map_untouched_range(range)
         .map_err(|error| VisualTextError::Source(error.to_string()))?
-        .offset();
-    let delta = i64::try_from(moved.get())
+    else {
+        return Ok(None);
+    };
+    let delta = i64::try_from(mapped.start().get())
         .ok()
         .zip(i64::try_from(range.start().get()).ok())
         .and_then(|(new, old)| new.checked_sub(old))

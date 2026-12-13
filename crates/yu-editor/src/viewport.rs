@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use yu_core::{Affinity, ByteOffset, Document, Rect, Revision, TextAnchor, TextRange};
+use yu_core::{ByteOffset, Document, Rect, Revision, TextRange};
 use yu_layout::{HeightIndex, HeightIndexError, LayoutConfig};
 use yu_markdown::{BlockKind, MarkdownDocument};
 use yu_markdown::html::HtmlIndex;
@@ -786,15 +786,10 @@ impl ViewportLayout {
         let mut mapped = Vec::with_capacity(self.entries.len());
         let mut measured = 0_usize;
         for entry in self.entries.iter() {
-            if changes
-                .changes()
-                .iter()
-                .any(|change| change_affects_range(*change, entry.key.range))
-            {
+            let Some(range) = changes.map_untouched_range(entry.key.range)? else {
                 self.invalidated = self.invalidated.saturating_add(1);
                 continue;
-            }
-            let range = map_range(entry.key.range, changes)?;
+            };
             mapped.push(ViewportEntry {
                 key: ViewportKey {
                     context_key: entry.key.context_key,
@@ -1012,35 +1007,12 @@ impl From<HeightIndexError> for ViewportError {
     }
 }
 
-fn change_affects_range(change: yu_text::TextChange, range: TextRange) -> bool {
-    let old = change.old_range();
-    old.start() <= range.end() && old.end() >= range.start()
-}
-
 fn range_precedes(left: TextRange, right: TextRange) -> bool {
     left.start() < right.start() || (left.start() == right.start() && left.end() < right.end())
 }
 
 fn range_precedes_or_equal(left: TextRange, right: TextRange) -> bool {
     range_precedes(left, right) || left == right
-}
-
-fn map_range(range: TextRange, changes: &ChangeSet) -> Result<TextRange, ViewportError> {
-    let start = changes
-        .map_anchor(TextAnchor::new(
-            changes.before(),
-            range.start(),
-            Affinity::Before,
-        ))?
-        .offset();
-    let end = changes
-        .map_anchor(TextAnchor::new(
-            changes.before(),
-            range.end(),
-            Affinity::After,
-        ))?
-        .offset();
-    TextRange::new(start, end).ok_or(ViewportError::InvalidRange)
 }
 
 #[cfg(test)]

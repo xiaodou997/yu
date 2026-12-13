@@ -218,55 +218,60 @@ impl ChangeSet {
             });
         }
 
-        let original = anchor.offset().get();
-        let mut delta = 0_i128;
+        let offset = anchor.offset();
+        // A replacement ending here is behind us. An insertion at this exact
+        // position still owns the anchor, even if a replacement starts here too.
+        let passed = self.changes.partition_point(|change| {
+            change.old_range.end() <= offset && change.old_range.start() < offset
+        });
+        let mapped = match self.changes.get(passed) {
+            Some(change) if change.old_range.start() <= offset => match anchor.affinity() {
+                Affinity::Before => change.new_range.start(),
+                Affinity::After => change.new_range.end(),
+            },
+            _ => self.map_after_prefix(passed, offset)?,
+        };
+        Ok(TextAnchor::new(self.after, mapped, anchor.affinity()))
+    }
 
-        for change in &self.changes {
-            let old = change.old_range;
-            let start = old.start().get();
-            let end = old.end().get();
-            let new_start = i128::from(start) + delta;
-            let new_end = new_start + i128::from(change.new_range.len());
-
-            if original < start {
-                break;
-            }
-
-            if old.is_empty() && original == start {
-                let mapped = match anchor.affinity() {
-                    Affinity::Before => new_start,
-                    Affinity::After => new_end,
-                };
-                return Ok(TextAnchor::new(
-                    self.after,
-                    offset_from_i128(mapped).map_err(|_| AnchorMapError::OffsetOverflow)?,
-                    anchor.affinity(),
-                ));
-            }
-
-            if original == start || (original > start && original < end) {
-                let mapped = match anchor.affinity() {
-                    Affinity::Before => new_start,
-                    Affinity::After => new_end,
-                };
-                return Ok(TextAnchor::new(
-                    self.after,
-                    offset_from_i128(mapped).map_err(|_| AnchorMapError::OffsetOverflow)?,
-                    anchor.affinity(),
-                ));
-            }
-
-            if original >= end {
-                delta += i128::from(change.new_range.len()) - i128::from(old.len());
-            }
+    /// Maps a range from the input revision only if neither its interior nor
+    /// either boundary was touched. Intended for source-backed block caches.
+    pub fn map_untouched_range(
+        &self,
+        range: TextRange,
+    ) -> Result<Option<TextRange>, AnchorMapError> {
+        let passed = self
+            .changes
+            .partition_point(|change| change.old_range.end() < range.start());
+        if self
+            .changes
+            .get(passed)
+            .is_some_and(|change| change.old_range.start() <= range.end())
+        {
+            return Ok(None);
         }
+        let start = self.map_after_prefix(passed, range.start())?;
+        let end = start
+            .checked_add(range.len())
+            .ok_or(AnchorMapError::OffsetOverflow)?;
+        Ok(TextRange::new(start, end))
+    }
 
-        let mapped = i128::from(original) + delta;
-        Ok(TextAnchor::new(
-            self.after,
-            offset_from_i128(mapped).map_err(|_| AnchorMapError::OffsetOverflow)?,
-            anchor.affinity(),
-        ))
+    // The previous edit's output end already incorporates the entire prefix
+    // delta. The unchanged gap between that end and the offset keeps its length.
+    fn map_after_prefix(
+        &self,
+        passed: usize,
+        offset: ByteOffset,
+    ) -> Result<ByteOffset, AnchorMapError> {
+        let Some(previous) = self.changes[..passed].last() else {
+            return Ok(offset);
+        };
+        previous
+            .new_range
+            .end()
+            .checked_add(offset.get() - previous.old_range.end().get())
+            .ok_or(AnchorMapError::OffsetOverflow)
     }
 }
 
@@ -484,6 +489,101 @@ mod tests {
                 .expect("anchor should map")
                 .offset(),
             ByteOffset::new(4)
+        );
+    }
+
+    #[test]
+    fn indexed_mapping_matches_linear_replay_for_adjacent_edits_and_gaps() {
+        let candidates = [
+            Edit::new(range(0, 0), "🙂"),
+            Edit::new(range(0, 2), ""),
+            Edit::new(range(2, 2), "x"),
+            Edit::new(range(2, 4), "羽"),
+            Edit::new(range(4, 6), ""),
+            Edit::new(range(7, 7), ""),
+            Edit::new(range(8, 8), "!"),
+        ];
+        for mask in 0..(1 << candidates.len()) {
+            let mut buffer = TextBuffer::new("abcdefgh");
+            let edits = candidates
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, edit)| edit.clone());
+            let result = buffer
+                .apply(&Transaction::new(buffer.revision(), edits))
+                .expect("valid edits");
+            let changes = result.change_set();
+            for at in 0..=8 {
+                let offset = ByteOffset::new(at);
+                for affinity in [Affinity::Before, Affinity::After] {
+                    let mut expected = at;
+                    for change in changes.changes() {
+                        let old = change.old_range();
+                        if offset < old.start() {
+                            break;
+                        }
+                        if offset == old.start() || offset < old.end() {
+                            if affinity == Affinity::After {
+                                expected += change.new_range().len();
+                            }
+                            expected -= at - old.start().get();
+                            break;
+                        }
+                        expected = expected - old.len() + change.new_range().len();
+                    }
+                    let anchor = TextAnchor::new(changes.before(), offset, affinity);
+                    assert_eq!(
+                        changes.map_anchor(anchor),
+                        Ok(TextAnchor::new(
+                            changes.after(),
+                            ByteOffset::new(expected),
+                            affinity
+                        )),
+                        "mask {mask}, anchor {anchor:?}"
+                    );
+                }
+                for end in at..=8 {
+                    let query = range(at, end);
+                    let touched = changes.changes().iter().any(|change| {
+                        let old = change.old_range();
+                        old.start() <= query.end() && old.end() >= query.start()
+                    });
+                    let expected = (!touched).then(|| {
+                        let anchor = TextAnchor::new(changes.before(), offset, Affinity::Before);
+                        let start = changes.map_anchor(anchor).expect("anchor").offset().get();
+                        range(start, start + query.len())
+                    });
+                    assert_eq!(changes.map_untouched_range(query), Ok(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_mapping_rejects_stale_anchors_and_offset_overflow() {
+        let mut buffer = TextBuffer::new("");
+        let applied = buffer
+            .apply(&Transaction::new(
+                buffer.revision(),
+                [Edit::new(range(0, 0), "x")],
+            ))
+            .expect("insert");
+        let changes = applied.change_set();
+        let end = ByteOffset::new(u64::MAX);
+        let stale = TextAnchor::new(changes.after(), end, Affinity::After);
+        assert!(matches!(
+            changes.map_anchor(stale),
+            Err(AnchorMapError::WrongRevision { .. })
+        ));
+        let anchor = TextAnchor::new(changes.before(), end, Affinity::After);
+        assert_eq!(
+            changes.map_anchor(anchor),
+            Err(AnchorMapError::OffsetOverflow)
+        );
+        assert_eq!(
+            changes.map_untouched_range(range(1, u64::MAX)),
+            Err(AnchorMapError::OffsetOverflow)
         );
     }
 
