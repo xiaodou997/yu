@@ -111,22 +111,6 @@ mod native {
             out_attachment: *mut *mut c_void,
         ) -> i32;
         pub fn yu_metal_detach_layer_from_view(attachment: *mut c_void);
-        // Probe-only AppKit host entry points are referenced by the ignored
-        // lifecycle test, not by the production backend path.
-        #[allow(dead_code)]
-        pub fn yu_metal_create_appkit_probe_host(
-            width: f64,
-            height: f64,
-            out_host: *mut *mut c_void,
-            out_view: *mut *mut c_void,
-        ) -> i32;
-        #[allow(dead_code)]
-        pub fn yu_metal_destroy_appkit_probe_host(host: *mut c_void);
-        #[allow(dead_code)]
-        pub fn yu_metal_run_appkit_on_main(
-            callback: Option<extern "C" fn(*mut c_void)>,
-            context: *mut c_void,
-        );
         pub fn yu_metal_resize_layer(
             layer: *mut c_void,
             pixel_width: f64,
@@ -2877,6 +2861,10 @@ impl MetalFrameRenderer {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../tests/support/appkit_frame.rs"]
+mod appkit_frame;
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3195,7 +3183,7 @@ mod tests {
     fn viewport_host_session_accepts_workspace_publication_once_in_order() {
         use std::sync::Arc;
 
-        let publication = appkit_probe_publication();
+        let publication = super::appkit_frame::appkit_probe_publication();
         let revision = publication.revision();
         let serial = publication.serial();
         let publication_handle = publication.frame_handle();
@@ -3481,199 +3469,5 @@ mod tests {
             result,
             Ok(()) | Err(MetalRenderError::DrawableUnavailable)
         ));
-    }
-
-    #[cfg(target_os = "macos")]
-    struct AppKitProbeState {
-        surface: MetalSurface,
-        renderer: MetalFrameRenderer,
-        publication: ViewportFramePublication,
-        session: MetalViewportHostSession,
-        uploader: MetalUploader,
-        atlas: MetalAtlas,
-        stale: Option<Result<u64, MetalViewportHostError>>,
-        first: Option<Result<MetalViewportHostSubmission, MetalViewportHostError>>,
-        second: Option<Result<MetalViewportHostSubmission, MetalViewportHostError>>,
-        attachment_error: Option<MetalRenderError>,
-        host_created: bool,
-    }
-
-    #[cfg(target_os = "macos")]
-    fn appkit_probe_publication() -> ViewportFramePublication {
-        use yu_editor::{EditorDocument, LayoutConfig, ViewportConfig, ViewportSpan};
-        use yu_font::{FontRequest, GlyphAtlasConfig};
-        use yu_scene::{Rect, Rgba8};
-        use yu_workspace::ViewportRenderConfig;
-
-        let font_size = 14.0;
-        let shaper = yu_font_macos::CoreTextShaper::from_system_ui(
-            FontRequest::new(".SFNS-Regular", font_size).expect("probe font request"),
-        )
-        .expect("CoreText probe shaper");
-        let metrics = shaper
-            .viewport_metrics("A羽🙂")
-            .expect("CoreText probe metrics");
-        let viewport = ViewportSpan::new(0.0, 160.0);
-        let mut document = EditorDocument::new("# Yu Metal\n\nhello **viewport**");
-        document
-            .set_viewport_config(ViewportConfig::new(
-                LayoutConfig::new(280.0, metrics.line_height()),
-                metrics.line_height(),
-                0.0,
-            ))
-            .expect("probe viewport config");
-        let mut builder = CoreTextViewportFrameBuilder::with_shaper(
-            shaper,
-            ViewportRenderConfig::new(
-                viewport,
-                font_size,
-                Rect::new(0.0, 0.0, 320.0, 180.0).expect("probe scene viewport"),
-                Rgba8::new(24, 28, 36, 255),
-            ),
-            GlyphAtlasConfig::new(1024, 1024, 2).expect("atlas config"),
-        )
-        .expect("CoreText viewport builder");
-        builder
-            .publish(&mut document)
-            .expect("CoreText workspace frame")
-    }
-
-    #[cfg(target_os = "macos")]
-    extern "C" fn run_appkit_probe(context: *mut std::ffi::c_void) {
-        use std::ptr::NonNull;
-
-        let state = unsafe { &mut *(context.cast::<AppKitProbeState>()) };
-        let mut host = std::ptr::null_mut();
-        let mut view = std::ptr::null_mut();
-        let created = unsafe {
-            native::yu_metal_create_appkit_probe_host(320.0, 180.0, &mut host, &mut view)
-        };
-        let Some(view) = NonNull::new(view) else {
-            return;
-        };
-        if created == 0 || host.is_null() {
-            return;
-        }
-        state.host_created = true;
-
-        match unsafe { state.surface.attach_to_view(view) } {
-            Ok(attachment) => {
-                let stale_revision = state
-                    .publication
-                    .revision()
-                    .next()
-                    .expect("probe revision successor");
-                let mut stale_session =
-                    MetalViewportHostSession::new(stale_revision, state.surface.generation());
-                state.stale = Some(stale_session.accept_publication(state.publication.clone()));
-                state.first = Some(state.session.submit(
-                    &mut state.renderer,
-                    &state.surface,
-                    &mut state.uploader,
-                    &mut state.atlas,
-                ));
-                drop(attachment);
-            }
-            Err(error) => {
-                state.attachment_error = Some(error);
-            }
-        }
-
-        if state.attachment_error.is_none() {
-            let resize = SurfaceConfig::new(300.0, 160.0, 2.0)
-                .map_err(MetalRenderError::from)
-                .and_then(|config| state.surface.resize(config).map(|()| config));
-            if resize.is_ok() {
-                let generation = state.surface.generation();
-                let _ = state.session.sync_surface_generation(generation);
-                match unsafe { state.surface.attach_to_view(view) } {
-                    Ok(attachment) => {
-                        state.second = Some(state.session.submit(
-                            &mut state.renderer,
-                            &state.surface,
-                            &mut state.uploader,
-                            &mut state.atlas,
-                        ));
-                        drop(attachment);
-                    }
-                    Err(error) => {
-                        state.attachment_error = Some(error);
-                    }
-                }
-            }
-        }
-
-        unsafe { native::yu_metal_destroy_appkit_probe_host(host) };
-    }
-
-    #[cfg(target_os = "macos")]
-    #[ignore = "requires a macOS AppKit session with a Metal-capable device"]
-    #[test]
-    fn macos_appkit_attachment_resize_and_drawable_probe_are_live() {
-        let device = MetalDevice::system_default().expect("Metal device");
-        let surface = MetalSurface::new(
-            device.clone(),
-            SurfaceConfig::new(320.0, 180.0, 2.0).expect("surface config"),
-        )
-        .expect("surface");
-        let publication = appkit_probe_publication();
-        let revision = publication.revision();
-        let mut session = MetalViewportHostSession::new(revision, 0);
-        session
-            .accept_publication(publication.clone())
-            .expect("probe frame publish");
-        let state = AppKitProbeState {
-            surface,
-            renderer: MetalFrameRenderer::new(device.clone()).expect("renderer"),
-            publication,
-            session,
-            uploader: MetalUploader::new(device),
-            atlas: MetalAtlas::new(),
-            stale: None,
-            first: None,
-            second: None,
-            attachment_error: None,
-            host_created: false,
-        };
-        let mut state = state;
-        unsafe {
-            native::yu_metal_run_appkit_on_main(
-                Some(run_appkit_probe),
-                (&mut state as *mut AppKitProbeState).cast::<std::ffi::c_void>(),
-            );
-        }
-        assert!(state.host_created, "AppKit probe host was not created");
-        assert!(state.attachment_error.is_none());
-        assert_eq!(
-            state.stale,
-            Some(Err(MetalViewportHostError::Frame(
-                yu_workspace::ViewportFrameError::Stale {
-                    expected: revision.next().expect("probe revision successor"),
-                    actual: revision,
-                },
-            )))
-        );
-        assert!(
-            matches!(state.first, Some(Ok(MetalViewportHostSubmission { revision: submitted, .. })) if submitted == revision)
-                || matches!(
-                    state.first,
-                    Some(Err(MetalViewportHostError::Render(
-                        MetalRenderError::DrawableUnavailable
-                    )))
-                )
-        );
-        assert!(
-            matches!(state.second, Some(Ok(MetalViewportHostSubmission { revision: submitted, .. })) if submitted == revision)
-                || matches!(
-                    state.second,
-                    Some(Err(MetalViewportHostError::Render(
-                        MetalRenderError::DrawableUnavailable
-                    )))
-                )
-        );
-        assert_eq!(state.atlas.page_count(), 1);
-        if matches!(state.first, Some(Ok(_))) || matches!(state.second, Some(Ok(_))) {
-            assert_eq!(state.renderer.last_consumed_revision(), Some(revision));
-        }
     }
 }

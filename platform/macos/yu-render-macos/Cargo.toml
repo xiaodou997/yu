@@ -19,5 +19,10 @@ yu-scene = { path = "../../../crates/yu-scene" }
 yu-workspace = { path = "../../../crates/yu-workspace" }
 yu-font-macos = { path = "../yu-font-macos" }
 
+# The live AppKit probe must own the process main thread.
+[[test]]
+name = "appkit_surface"
+harness = false
+
 [lints]
 workspace = true

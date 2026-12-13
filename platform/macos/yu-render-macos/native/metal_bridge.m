@@ -313,9 +313,8 @@ typedef struct {
 typedef struct {
     NSWindow *window;
     NSView *view;
+    NSAutoreleasePool *pool;
 } YuMetalAppKitProbeHost;
-
-typedef void (*YuMetalAppKitCallback)(void *context);
 
 typedef struct {
     id<MTLRenderPipelineState> clear_pipeline;
@@ -516,7 +515,7 @@ int yu_metal_create_appkit_probe_host(
     void **out_host,
     void **out_view
 ) {
-    if (width <= 0.0 || height <= 0.0 || out_host == NULL || out_view == NULL) {
+    if (![NSThread isMainThread] || width <= 0.0 || height <= 0.0 || out_host == NULL || out_view == NULL) {
         return 0;
     }
     YuMetalAppKitProbeHost *host = calloc(1, sizeof(YuMetalAppKitProbeHost));
@@ -524,6 +523,8 @@ int yu_metal_create_appkit_probe_host(
         return 0;
     }
 
+    // The standalone test has no AppKit run loop to drain autoreleased objects.
+    host->pool = [[NSAutoreleasePool alloc] init];
     NSApplication *application = [NSApplication sharedApplication];
     [application setActivationPolicy:NSApplicationActivationPolicyRegular];
     NSRect frame = NSMakeRect(0.0, 0.0, width, height);
@@ -535,12 +536,16 @@ int yu_metal_create_appkit_probe_host(
                     backing:NSBackingStoreBuffered
                       defer:NO];
     if (window == nil) {
+        [host->pool drain];
         free(host);
         return 0;
     }
+    // The probe owns the window and releases it explicitly after close.
+    [window setReleasedWhenClosed:NO];
     NSView *view = [[NSView alloc] initWithFrame:frame];
     if (view == nil) {
         [window release];
+        [host->pool drain];
         free(host);
         return 0;
     }
@@ -567,24 +572,8 @@ void yu_metal_destroy_appkit_probe_host(void *host_ptr) {
     [host->window close];
     [host->view release];
     [host->window release];
+    [host->pool drain];
     free(host);
-}
-
-void yu_metal_run_appkit_on_main(YuMetalAppKitCallback callback, void *context) {
-    if (callback == NULL) {
-        return;
-    }
-    if ([NSThread isMainThread]) {
-        @autoreleasepool {
-            callback(context);
-        }
-        return;
-    }
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            callback(context);
-        }
-    });
 }
 
 int yu_metal_presentation_serial_self_check(void) {
