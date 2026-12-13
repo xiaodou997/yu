@@ -328,7 +328,6 @@ typedef struct {
 
 typedef struct {
     id<MTLTexture> texture;
-    id<MTLTexture> scroll_scratch;
     NSMutableArray<id<MTLBuffer>> *vertex_pool;
     // At most two render command buffers may be waiting for the GPU.  The
     // render host is called from AppKit's main thread, so this gate must be
@@ -447,7 +446,7 @@ int yu_metal_create_layer(
     [layer retain];
     layer.device = (id<MTLDevice>)device_ptr;
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    // The retained target is copied into this texture by a blit encoder.
+    // Blits both read and write the drawable during retained scrolling.
     layer.framebufferOnly = NO;
     // Bound drawable acquisition waits. This timeout is not a non-blocking API.
     layer.allowsNextDrawableTimeout = YES;
@@ -705,7 +704,6 @@ void yu_metal_release_render_target(void *target_ptr) {
     }
     YuMetalRenderTarget *target = (YuMetalRenderTarget *)target_ptr;
     [target->texture release];
-    [target->scroll_scratch release];
     [target->vertex_pool release];
     dispatch_release(target->in_flight);
     free(target);
@@ -1162,24 +1160,14 @@ int yu_metal_render_plan(
         return 3;
     }
 
-    // Encode the move in the same buffer as the redraw. Failed preparation
-    // never commits a half-scrolled target. Scratch avoids overlapping copies.
+    // Stage the overlap in the acquired drawable. Its contents are replaced
+    // by the full target blit before presentation. Both moves and the redraw
+    // share one command buffer, so failures never commit a partial scroll.
     if (scroll_pixels != 0) {
         NSUInteger amount = (NSUInteger)llabs((long long)scroll_pixels);
         if (full_clear || amount >= target->height) {
             dispatch_semaphore_signal(target->in_flight);
             return 0;
-        }
-        if (target->scroll_scratch == nil) {
-            MTLTextureDescriptor *descriptor = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:target->texture.pixelFormat
-                width:target->width height:target->height mipmapped:NO];
-            descriptor.storageMode = MTLStorageModePrivate;
-            target->scroll_scratch = [target->texture.device newTextureWithDescriptor:descriptor];
-            if (target->scroll_scratch == nil) {
-                dispatch_semaphore_signal(target->in_flight);
-                return 0;
-            }
         }
         id<MTLBlitCommandEncoder> move = [command_buffer blitCommandEncoder];
         if (move == nil) {
@@ -1191,9 +1179,9 @@ int yu_metal_render_plan(
         NSUInteger destination_y = scroll_pixels > 0 ? 0 : amount;
         [move copyFromTexture:target->texture sourceSlice:0 sourceLevel:0
             sourceOrigin:MTLOriginMake(0, source_y, 0) sourceSize:overlap
-            toTexture:target->scroll_scratch destinationSlice:0 destinationLevel:0
+            toTexture:drawable.texture destinationSlice:0 destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [move copyFromTexture:target->scroll_scratch sourceSlice:0 sourceLevel:0
+        [move copyFromTexture:drawable.texture sourceSlice:0 sourceLevel:0
             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:overlap
             toTexture:target->texture destinationSlice:0 destinationLevel:0
             destinationOrigin:MTLOriginMake(0, destination_y, 0)];
