@@ -157,7 +157,7 @@ use std::collections::{BTreeMap, HashSet};
 use yu_assets::ImageKey;
 #[cfg(target_os = "macos")]
 use yu_core::Revision;
-use yu_core::{LineIndex, TextRange, Utf16Offset, Utf16Range};
+use yu_core::{ByteOffset, LineIndex, TextRange, Utf16Offset, Utf16Range};
 use yu_editor::{
     ACCESSIBILITY_SEMANTIC_FLAG_EXPANDED, ACCESSIBILITY_SEMANTIC_FLAG_ORDERED,
     ACCESSIBILITY_SEMANTIC_FLAG_TASK_DONE, AccessibilitySemanticNode,
@@ -10445,8 +10445,6 @@ pub unsafe extern "C" fn yu_storage_reading_geometry(
 
 #[cfg(test)]
 mod tests {
-    use yu_core::ByteOffset;
-
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
