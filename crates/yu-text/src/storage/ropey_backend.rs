@@ -31,6 +31,12 @@ pub(crate) struct RopeyStore {
 }
 
 impl RopeyStore {
+    pub(crate) fn from_snapshot(snapshot: &RopeySnapshot) -> Self {
+        Self {
+            rope: snapshot.rope.clone(),
+        }
+    }
+
     pub(crate) fn new(text: String) -> Self {
         Self {
             rope: Rope::from_str(&text),

@@ -207,6 +207,16 @@ pub struct TextBuffer {
 }
 
 impl TextBuffer {
+    /// Resume editing a snapshot at its original revision, sharing its text
+    /// until the next edit. Used to discard unpublished history replay steps.
+    #[must_use]
+    pub fn from_snapshot(snapshot: &TextSnapshot) -> Self {
+        Self {
+            revision: snapshot.revision(),
+            storage: Storage::from_snapshot(&snapshot.inner.storage),
+        }
+    }
+
     #[must_use]
     pub fn new(text: impl Into<String>) -> Self {
         Self {

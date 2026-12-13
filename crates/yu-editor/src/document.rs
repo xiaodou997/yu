@@ -10,7 +10,7 @@ use crate::blockview::BlockView;
 use crate::layout_tokens::{collapsed_block_gap, content_bottom_inset, content_origin_y};
 use crate::table::TableResizeCommit;
 use yu_markdown::{BlockKind, IncrementalParseError, MarkdownDocument, TaskState};
-use yu_state::{EditorHistory, HistoryGroup, HistoryStats, Selections};
+use yu_state::{EditorHistory, HistoryEntry, HistoryGroup, HistoryStats, Selections};
 use yu_text::{
     AppliedTransaction, EditError, TextBuffer, TextPositionError, TextSnapshot, Transaction,
 };
@@ -323,7 +323,10 @@ impl EditorDocument {
     ) -> Result<AppliedTransaction, EditorDocumentError> {
         let before = self.presentation.selections.clone();
         let widths = self.presentation.table_widths.clone();
-        let applied = self.apply_transaction_core(transaction)?;
+        let (applied, image_range) = self.apply_transaction_core(transaction)?;
+        // Every source version reachable by undo/redo has already contributed
+        // its destinations. Replay must not publish new ones from a failed group.
+        self.remember_image_destinations(image_range);
         let token = self.state.width_history.capture(widths);
         self.state.history.record(&applied, group);
         self.state.history.record_presentation(token);
@@ -337,7 +340,7 @@ impl EditorDocument {
     fn apply_transaction_core(
         &mut self,
         transaction: &Transaction,
-    ) -> Result<AppliedTransaction, EditorDocumentError> {
+    ) -> Result<(AppliedTransaction, Option<TextRange>), EditorDocumentError> {
         self.state.preferred_x = None;
         let before_snapshot = self.snapshot();
         let applied = self.state.buffer.apply(transaction)?;
@@ -392,7 +395,6 @@ impl EditorDocument {
             == incremental.document().reference_definitions().fingerprint())
         .then_some(incremental.reparsed_range());
         self.presentation.markdown = Arc::new(incremental.into_document());
-        self.remember_image_destinations(image_range);
         // Search keeps canonical, non-overlapping source ranges. A local
         // update may reuse them only when the greedy matcher converges;
         // otherwise retain the full search for correctness.
@@ -403,7 +405,7 @@ impl EditorDocument {
             )));
         }
         self.state.last_source_change = source_change_from_applied(&before_snapshot, &applied)?;
-        Ok(applied)
+        Ok((applied, image_range))
     }
 
     /// Starts or replaces the transient composition overlay.
@@ -926,92 +928,81 @@ impl EditorDocument {
             .finish_selection(self.presentation.selections.clone());
     }
 
-    /// Replays one grouped set of inverse transactions without recording the
-    /// replay itself as a new edit. The inverse of each replay becomes the
-    /// corresponding redo transaction.
+    /// Replays a group of inverse transactions and records the corresponding redo group.
     pub fn undo(&mut self) -> Result<CommandResult, EditorDocumentError> {
-        let Some(entries) = self.state.history.pop_undo_group() else {
-            self.state.history.break_group();
-            return Ok(self.command_result(false));
-        };
-        let mut redo = Vec::with_capacity(entries.len());
-        let mut rollback = Vec::with_capacity(entries.len());
-        let original_widths = self.presentation.table_widths.clone();
-        for entry in &entries {
-            let widths = self.presentation.table_widths.clone();
-            let transaction = entry.transaction_for(self.revision());
-            match self.apply_transaction_core(&transaction) {
-                Ok(applied) => {
-                    if let Some(target) = entry.target_selections() {
-                        self.restore_history_selections(target)?;
-                    }
-                    rollback.push(applied.inverse().clone());
-                    self.restore_width_history(entry.target_presentation());
-                    let token = self.state.width_history.capture(widths);
-                    redo.push(
-                        entry
-                            .inverse(applied.inverse().clone())
-                            .with_presentation(token),
-                    );
-                }
-                Err(error) => {
-                    for transaction in rollback.iter().rev() {
-                        let _ = self.apply_transaction_core(transaction);
-                    }
-                    self.presentation.table_widths = original_widths;
-                    self.state.history.restore_undo_group(&entries);
-                    self.prune_width_history();
-                    return Err(error);
-                }
-            }
-        }
-        self.state.history.push_redo_group(redo);
-        self.prune_width_history();
-        Ok(self.command_result(true).requiring_full_source_sync())
+        self.replay_history(HistoryDirection::Undo)
     }
 
-    /// Replays one grouped set of forward transactions without recording the
-    /// replay itself as a new edit. The inverse of each replay is restored to
-    /// the undo stack in the original stack order.
+    /// Replays a group of forward transactions and restores the corresponding undo group.
     pub fn redo(&mut self) -> Result<CommandResult, EditorDocumentError> {
-        let Some(entries) = self.state.history.pop_redo_group() else {
+        self.replay_history(HistoryDirection::Redo)
+    }
+
+    fn replay_history(
+        &mut self,
+        direction: HistoryDirection,
+    ) -> Result<CommandResult, EditorDocumentError> {
+        let entries = match direction {
+            HistoryDirection::Undo => self.state.history.pop_undo_group(),
+            HistoryDirection::Redo => self.state.history.pop_redo_group(),
+        };
+        let Some(entries) = entries else {
             self.state.history.break_group();
             return Ok(self.command_result(false));
         };
-        let mut undo = Vec::with_capacity(entries.len());
-        let mut rollback = Vec::with_capacity(entries.len());
-        let original_widths = self.presentation.table_widths.clone();
-        for entry in &entries {
+
+        // No intermediate revision escapes this exclusive borrow. Keep the
+        // original source root and presentation until every step (including
+        // selection restoration) succeeds. Replaying inverses on error could
+        // itself fail or leave a previously clean document dirty.
+        let original = self.capture_render_snapshot();
+        let preferred_x = self.state.preferred_x;
+        let last_change = self.state.last_source_change;
+        let result = match self.replay_entries(&entries) {
+            Ok(inverse) => {
+                match direction {
+                    HistoryDirection::Undo => self.state.history.push_redo_group(inverse),
+                    HistoryDirection::Redo => self.state.history.push_undo_group(inverse),
+                }
+                Ok(self.command_result(true).requiring_full_source_sync())
+            }
+            Err(error) => {
+                self.presentation = original.into_layout_context();
+                self.state.buffer = TextBuffer::from_snapshot(&self.presentation.source);
+                self.state.preferred_x = preferred_x;
+                self.state.last_source_change = last_change;
+                match direction {
+                    HistoryDirection::Undo => self.state.history.restore_undo_group(&entries),
+                    HistoryDirection::Redo => self.state.history.restore_redo_group(&entries),
+                }
+                Err(error)
+            }
+        };
+        self.prune_width_history();
+        result
+    }
+
+    fn replay_entries(
+        &mut self,
+        entries: &[HistoryEntry],
+    ) -> Result<Vec<HistoryEntry>, EditorDocumentError> {
+        let mut inverse = Vec::with_capacity(entries.len());
+        for entry in entries {
             let widths = self.presentation.table_widths.clone();
             let transaction = entry.transaction_for(self.revision());
-            match self.apply_transaction_core(&transaction) {
-                Ok(applied) => {
-                    if let Some(target) = entry.target_selections() {
-                        self.restore_history_selections(target)?;
-                    }
-                    rollback.push(applied.inverse().clone());
-                    self.restore_width_history(entry.target_presentation());
-                    let token = self.state.width_history.capture(widths);
-                    undo.push(
-                        entry
-                            .inverse(applied.inverse().clone())
-                            .with_presentation(token),
-                    );
-                }
-                Err(error) => {
-                    for transaction in rollback.iter().rev() {
-                        let _ = self.apply_transaction_core(transaction);
-                    }
-                    self.presentation.table_widths = original_widths;
-                    self.state.history.restore_redo_group(&entries);
-                    self.prune_width_history();
-                    return Err(error);
-                }
+            let (applied, _) = self.apply_transaction_core(&transaction)?;
+            if let Some(target) = entry.target_selections() {
+                self.restore_history_selections(target)?;
             }
+            self.restore_width_history(entry.target_presentation());
+            let token = self.state.width_history.capture(widths);
+            inverse.push(
+                entry
+                    .inverse(applied.inverse().clone())
+                    .with_presentation(token),
+            );
         }
-        self.state.history.push_undo_group(undo);
-        self.prune_width_history();
-        Ok(self.command_result(true).requiring_full_source_sync())
+        Ok(inverse)
     }
 
     /// Inserts a line ending and, when the caret is in a list item, continues
@@ -2304,6 +2295,11 @@ struct SourceLine {
 enum CollapseTo {
     Start,
     End,
+}
+
+enum HistoryDirection {
+    Undo,
+    Redo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4352,6 +4348,75 @@ outside
             .execute(EditorCommand::DeleteSelections)
             .expect("empty cut");
         assert_eq!(document.revision(), revision);
+    }
+
+    #[test]
+    fn failed_history_replay_restores_source_selection_and_both_stacks() {
+        // Inject an invalid range after zero, one or two valid replay steps.
+        for undo in [true, false] {
+            for valid_steps in 0..=2 {
+                let mut document = EditorDocument::new("abc");
+                set_caret(&mut document, 2);
+                document.set_search_query("b");
+                let before = document.capture_render_snapshot();
+                let selection = document.selections().clone();
+                let entry = |range| {
+                    yu_state::HistoryEntry::new(
+                        Transaction::new(Revision::INITIAL, [Edit::new(range, "x")]),
+                        1,
+                    )
+                };
+                let mut entries = vec![entry(source_range(99, 100))];
+                entries.extend((0..valid_steps).map(|_| entry(source_range(0, 0))));
+                if undo {
+                    document.state.history.push_undo_group(entries);
+                } else {
+                    document.state.history.push_redo_group(entries);
+                }
+                let depth = document.history_stats();
+                for _ in 0..2 {
+                    let result = if undo {
+                        document.undo()
+                    } else {
+                        document.redo()
+                    };
+                    assert!(matches!(
+                        result,
+                        Err(EditorDocumentError::Edit(EditError::OutOfBounds { .. }))
+                    ));
+                    assert_eq!(document.snapshot().as_str(), "abc");
+                    assert_eq!(document.revision(), Revision::INITIAL);
+                    assert_eq!(document.selections(), &selection);
+                    assert_eq!(document.history_stats(), depth);
+                    assert!(before.can_reuse_layout_context(&document));
+                }
+                document
+                    .execute(EditorCommand::insert_text("!"))
+                    .expect("edit after failure");
+                assert_eq!(document.snapshot().as_str(), "ab!c");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_history_selection_aborts_the_whole_replay() {
+        let mut document = EditorDocument::new("abc");
+        set_caret(&mut document, 3);
+        document
+            .execute(EditorCommand::insert_text("!"))
+            .expect("insert");
+        let before = document.selections().clone();
+        let depth = document.history_stats();
+        // The post-insert caret lies beyond the end of the replayed text.
+        document
+            .state
+            .history
+            .record_selections(before.clone(), before.clone());
+        assert!(document.undo().is_err());
+        assert_eq!(document.snapshot().as_str(), "abc!");
+        assert_eq!(document.selections(), &before);
+        assert_eq!(document.history_stats(), depth);
+        assert_eq!(document.revision(), Revision::new(1));
     }
 
     #[test]
