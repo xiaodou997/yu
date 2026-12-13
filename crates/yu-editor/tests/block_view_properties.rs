@@ -1322,11 +1322,18 @@ fn code_box_edges_are_asymmetric_theme_scaled_and_counted_once() {
                 &MonospaceMetrics::new(8.0),
             )
             .expect("code layout");
-            let background =
-                yu_editor::layout_tokens::code_block_background_rect(400.0, block.height(), config)
-                    .expect("background");
+            // Fenced code reserves a toolbar above the theme padding. The scene
+            // includes it in the background's content height exactly once.
+            let toolbar = yu_editor::layout_tokens::fenced_code_toolbar_height(kind, config);
+            assert_eq!(toolbar, 22.0 * zoom);
+            let background = yu_editor::layout_tokens::code_block_background_rect(
+                400.0,
+                block.height() + toolbar,
+                config,
+            )
+            .expect("background");
             let top = yu_editor::layout_tokens::content_origin_y(kind, config);
-            assert_eq!(top, edges[2] * zoom);
+            assert_eq!(top, toolbar + edges[2] * zoom);
             assert!(
                 (background.height() - block.height() - top - edges[3] * zoom).abs() < 0.0001,
                 "vertical edge sum must agree within f32 rounding"
