@@ -1579,29 +1579,26 @@ enum SearchHighlightLayer {
     OverSelection,
 }
 
-impl SearchHighlightLayer {
-    /// 这一层要不要画这个 role。`None` 表示这个 role 不归搜索管。
-    const fn wants(self, role: EditorDecorationPrimitiveRole) -> Option<bool> {
-        match (self, role) {
-            (Self::UnderSelection, EditorDecorationPrimitiveRole::SearchMatch)
-            | (Self::OverSelection, EditorDecorationPrimitiveRole::SearchCurrent) => Some(true),
-            (Self::UnderSelection, EditorDecorationPrimitiveRole::SearchCurrent)
-            | (Self::OverSelection, EditorDecorationPrimitiveRole::SearchMatch) => Some(false),
-            _ => None,
-        }
+// SearchState emits ordered, non-overlapping, nonempty matches. Both endpoints
+// are monotone, including when a match starts in the preceding block.
+fn search_hit_indices(hits: &[TextRange], block: TextRange) -> std::ops::Range<usize> {
+    if block.is_empty() {
+        return 0..0;
     }
+    let first = hits.partition_point(|hit| hit.end() <= block.start());
+    let last = hits.partition_point(|hit| hit.start() < block.end());
+    first..last
 }
 
-/// **分两层发，因为「当前命中」按定义就是选区那一段。**
-///
-/// 普通命中排在选区**之前**：选区是半透明的蓝，压上去两者都还看得见。
-/// 而当前命中排在选区**之后**——把它画在选区下面，半透明的蓝会把橙色调成
-/// 一块说不清的灰（实测 `(255,184,85)` 叠 `(0,122,255,97)` 得到
-/// `(158,160,150)`）。这是真实窗口截图抓出来的：所有断言都绿，画面只是脏。
-/// 它仍然排在 caret **之前**，caret 是最后一层。
-///
-/// **IME 组字期间整个跳过**：那时块的视觉字节流带着 preedit 覆盖层，匹配是
-/// 按 canonical 源码算的，两者对不上。少画几个框好过画在错的位置上。
+// Keep both boundaries: empty carets and the focus of a reversed selection
+// can sit exactly on a block edge. The document still resolves caret ownership.
+fn selections_at_block(selections: &Selections, block: TextRange) -> &[yu_editor::EditorSelection] {
+    let ranges = selections.as_slice();
+    let first = ranges.partition_point(|sel| sel.ordered_range().end() < block.start());
+    let last = ranges.partition_point(|sel| sel.ordered_range().start() <= block.end());
+    &ranges[first..last]
+}
+
 /// 这一段是不是整个落在某一条**非空**选区里。
 ///
 /// 选区按起点升序且互不重叠（不变量 B9），所以只用查「起点不晚于它的最后一条」
@@ -1617,6 +1614,16 @@ fn covered_by_a_selection(selections: &Selections, source: TextRange) -> bool {
     !range.is_empty() && range.start() <= source.start() && source.end() <= range.end()
 }
 
+/// **分两层发，因为「当前命中」按定义就是选区那一段。**
+///
+/// 普通命中排在选区**之前**：选区是半透明的蓝，压上去两者都还看得见。
+/// 而当前命中排在选区**之后**——把它画在选区下面，半透明的蓝会把橙色调成
+/// 一块说不清的灰（实测 `(255,184,85)` 叠 `(0,122,255,97)` 得到
+/// `(158,160,150)`）。这是真实窗口截图抓出来的：所有断言都绿，画面只是脏。
+/// 它仍然排在 caret **之前**，caret 是最后一层。
+///
+/// **IME 组字期间整个跳过**：那时块的视觉字节流带着 preedit 覆盖层，匹配是
+/// 按 canonical 源码算的，两者对不上。少画几个框好过画在错的位置上。
 fn append_search_highlights(
     builder: &mut SceneBuilder,
     document: &LayoutContext,
@@ -1646,7 +1653,18 @@ fn append_search_highlights(
     // primary 不是第二个可以对不上的下标：它是 `Selections` 自己的一部分，
     // 由导航必然更新的那条路带着走。
     let selections = document.selections();
-    let current = search.current(document.selections().primary().ordered_range());
+    let current = search.current(selections.primary().ordered_range());
+    let hits = search.matches();
+    let (color, role) = match layer {
+        SearchHighlightLayer::UnderSelection => (
+            style.search_match,
+            EditorDecorationPrimitiveRole::SearchMatch,
+        ),
+        SearchHighlightLayer::OverSelection => (
+            style.search_current,
+            EditorDecorationPrimitiveRole::SearchCurrent,
+        ),
+    };
     for ((geometry, layout), origin_y) in input
         .blocks()
         .iter()
@@ -1655,13 +1673,18 @@ fn append_search_highlights(
         .zip(content_origins.iter().copied())
     {
         let block = geometry.source();
-        // 匹配按文档顺序，二分给出「起点 < 块尾」的上界；跨进这个块的那一条
-        // 起点可能更靠前，所以下界给不出来，从头过滤。与
-        // `DecorationSet::in_range` 同一个理由。
-        let upper = search
-            .matches()
-            .partition_point(|hit| hit.start() < block.end());
-        for (index, hit) in search.matches()[..upper].iter().copied().enumerate() {
+        let indices = match layer {
+            SearchHighlightLayer::UnderSelection => search_hit_indices(hits, block),
+            SearchHighlightLayer::OverSelection => match current {
+                Some(index) => index..index + 1,
+                None => return Ok(()),
+            },
+        };
+        for index in indices {
+            if layer == SearchHighlightLayer::UnderSelection && current == Some(index) {
+                continue;
+            }
+            let hit = hits[index];
             let start = hit.start().max(block.start());
             let end = hit.end().min(block.end());
             if start >= end {
@@ -1690,20 +1713,6 @@ fn append_search_highlights(
             //
             // 当前命中不受影响：它排在选区**之上**，而且按定义就等于选区那一段。
             if current != Some(index) && covered_by_a_selection(selections, source) {
-                continue;
-            }
-            let (color, role) = if current == Some(index) {
-                (
-                    style.search_current,
-                    EditorDecorationPrimitiveRole::SearchCurrent,
-                )
-            } else {
-                (
-                    style.search_match,
-                    EditorDecorationPrimitiveRole::SearchMatch,
-                )
-            };
-            if layer.wants(role) != Some(true) {
                 continue;
             }
             append_visual_span_rects(
@@ -1881,7 +1890,7 @@ fn append_editor_decorations(
         // **每一条选区各与这个块求一次交，各发各的矩形；每一根落在这个块里的
         // focus 各发一根 caret。** 只画 primary 的表现是「屏幕上只有一个光标」
         // ——多光标看上去完全没生效，而不报错。
-        for selection in selections.as_slice() {
+        for selection in selections_at_block(selections, geometry.source()) {
             if document.block_index_for_source(selection.focus()) == Some(geometry.index()) {
                 let bias = match selection.affinity() {
                     CaretAffinity::Upstream => Bias::Before,
@@ -7153,6 +7162,49 @@ mod tests {
             first_caret > first_selection,
             "全部 caret 必须排在全部选区底色之后"
         );
+    }
+
+    #[test]
+    fn block_candidates_match_full_scan_at_every_boundary() {
+        let range = |start, end| {
+            TextRange::new(ByteOffset::new(start), ByteOffset::new(end)).expect("test range")
+        };
+        let hits = [range(0, 1), range(2, 8), range(8, 10), range(12, 16)];
+        let mut document = EditorDocument::new("abcdefghijklmnop");
+        let source = document.snapshot();
+        let selections = [(0, 0), (3, 1), (3, 6), (7, 7), (14, 9), (16, 16)].map(|(a, f)| {
+            EditorSelection::range(
+                &source,
+                ByteOffset::new(a),
+                ByteOffset::new(f),
+                CaretAffinity::Downstream,
+            )
+            .expect("selection")
+        });
+        document
+            .set_selections(selections, 4)
+            .expect("set selections");
+        for start in 0..=16 {
+            for end in start..=16 {
+                let block = range(start, end);
+                let expected = hits.iter().enumerate().filter_map(|(index, hit)| {
+                    (hit.start().max(block.start()) < hit.end().min(block.end())).then_some(index)
+                });
+                assert!(search_hit_indices(&hits, block).eq(expected), "{block:?}");
+                // The owning block can start at a selection's focus, even
+                // when the selection itself is entirely in the previous block.
+                let expected = selections.iter().filter(|selection| {
+                    let selected = selection.ordered_range();
+                    selected.start() <= block.end() && selected.end() >= block.start()
+                });
+                assert!(
+                    selections_at_block(document.selections(), block)
+                        .iter()
+                        .eq(expected),
+                    "{block:?}"
+                );
+            }
+        }
     }
 
     #[test]
