@@ -104,8 +104,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
     private let bridge: StorageBridge
     private var canonicalSource: String
     private var canonicalRevision: UInt64
-    private var semanticNodes: [NativeAccessibilitySemanticNode] = []
-    private var semanticElements: [YuAccessibilitySemanticElement] = []
+    private var cachedSemanticElements: [YuAccessibilitySemanticElement]?
     private var tableResizeAccessibilityDescriptors:
         [NativeTableResizeAccessibilityDivider] = []
     private var tableResizeAccessibilityElements:
@@ -156,8 +155,6 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         headingRotorDelegate = YuAccessibilityRotorDelegate(owner: self, kind: .heading)
         linkRotorDelegate = YuAccessibilityRotorDelegate(owner: self, kind: .link)
         autoresizingMask = [.width]
-        semanticNodes = bridge.accessibilitySemanticNodesIfAvailable ?? []
-        rebuildSemanticAccessibilityTree()
         synchronizeProjection()
     }
 
@@ -441,8 +438,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
     }
 
     @objc var accessibilityChildrenInNavigationOrder: [Any]? {
-        semanticElements.map { $0 as Any } + tableResizeAccessibilityElements
-            .map { $0 as Any }
+        accessibilityChildren()
     }
 
     /// Expose the same elements through AppKit's dedicated splitter
@@ -2485,8 +2481,11 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         }
     }
 
-    private func rebuildSemanticAccessibilityTree() {
-        postDestroyedSemanticElements()
+    /// Build once on the first children or rotor query after a refresh.
+    /// A failed snapshot may be retried, while a valid empty tree is cached.
+    private var semanticElements: [YuAccessibilitySemanticElement] {
+        if let cachedSemanticElements { return cachedSemanticElements }
+        guard let semanticNodes = bridge.accessibilitySemanticNodesIfAvailable else { return [] }
         let nodes = semanticNodes.filter {
             SemanticAccessibilityKind(rawValue: $0.kind) != .document
         }
@@ -2514,38 +2513,8 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
             element.parentObject = parent
             parent.semanticChildren.append(element)
         }
-        semanticElements = topLevel
-        rebuildTableResizeAccessibilityTree()
-    }
-
-    private func postDestroyedSemanticElements() {
-        for element in flattenSemanticElements(semanticElements) {
-            NSAccessibility.post(element: element, notification: .uiElementDestroyed)
-        }
-        postDestroyedTableResizeAccessibilityElements()
-    }
-
-    private func rebuildTableResizeAccessibilityTree() {
-        let descriptors = (tableResizeAccessibilityProvider?() ?? []).filter {
-            $0.revision == bridge.revision
-                && $0.kind == UInt8(YU_STORAGE_TABLE_RESIZE_COLUMN)
-                && $0.columnCount >= 2
-                && $0.index < $0.columnCount - 1
-                && $0.rect.origin.x.isFinite
-                && $0.rect.origin.y.isFinite
-                && $0.rect.width.isFinite
-                && $0.rect.height.isFinite
-                && $0.rect.width > 0.0
-                && $0.rect.height > 0.0
-        }
-        tableResizeAccessibilityDescriptors = descriptors
-        tableResizeAccessibilityElements = descriptors.map {
-            YuAccessibilityTableResizeElement(
-                descriptor: $0,
-                parent: self,
-                owner: self
-            )
-        }
+        cachedSemanticElements = topLevel
+        return topLevel
     }
 
     private func postDestroyedTableResizeAccessibilityElements() {
@@ -2570,8 +2539,15 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
     }
 
     func postAccessibilityRefresh() {
-        semanticNodes = bridge.accessibilitySemanticNodesIfAvailable ?? []
-        rebuildSemanticAccessibilityTree()
+        // Disclosure and source mode can change the tree at the same revision.
+        // Detach before posting so a synchronous query sees the new state.
+        if let previous = cachedSemanticElements {
+            cachedSemanticElements = nil
+            for element in flattenSemanticElements(previous) {
+                NSAccessibility.post(element: element, notification: .uiElementDestroyed)
+            }
+        }
+        refreshTableResizeAccessibility()
         NSAccessibility.post(element: self, notification: .valueChanged)
         NSAccessibility.post(element: self, notification: .layoutChanged)
         postSelectionChanged()

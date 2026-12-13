@@ -2286,6 +2286,7 @@ private func checkDisclosureAccessibility() throws {
         return find(view.accessibilityChildren() ?? [])
     }
     guard let closed = disclosure() else { preconditionFailure("Missing disclosure AX element") }
+    precondition(disclosure() === closed, "Repeated queries must preserve AX identity")
     precondition(closed.accessibilityRole() == .disclosureTriangle)
     precondition(closed.accessibilityLabel() == "摘要中文 & 内容")
     precondition((closed.accessibilityValue() as? NSNumber)?.boolValue == false)
@@ -2304,8 +2305,10 @@ private func checkDisclosureAccessibility() throws {
     precondition(view.string == original)
     let revision = bridge.revision
     let hidden = (original as NSString).range(of: "Hidden body")
+    guard let beforeReveal = disclosure() else { preconditionFailure("Missing closed disclosure") }
     view.navigate(toSource: hidden)
     precondition(view.selectedRange() == hidden)
+    precondition(disclosure() !== beforeReveal, "A reveal can change AX state without an edit")
     precondition((disclosure()?.accessibilityValue() as? NSNumber)?.boolValue == true)
     precondition(bridge.revision == revision && view.string == original)
     precondition(disclosure()?.accessibilityPerformPress() == true)
@@ -2362,6 +2365,9 @@ func runAccessibilitySelfCheck(path: String) -> Never {
         }
         let initialChildren = (textView.accessibilityChildren() ?? [])
             .compactMap { $0 as? YuAccessibilitySemanticElement }
+        let navigation = (textView.accessibilityChildrenInNavigationOrder ?? [])
+            .compactMap { $0 as? YuAccessibilitySemanticElement }
+        precondition(initialChildren.elementsEqual(navigation, by: { $0 === $1 }))
 
         func validate(
             _ elements: [YuAccessibilitySemanticElement],
@@ -2558,6 +2564,8 @@ func runAccessibilitySelfCheck(path: String) -> Never {
                 == "yu-table-divider-\(splitterRevision)-0-0"
         )
         precondition(splitter.parentObject === textView)
+        textView.postAccessibilityRefresh()
+        precondition((textView.accessibilitySplitters?.first as? YuAccessibilityTableResizeElement) === splitter)
         precondition(splitter.accessibilityFrame() == NSRect(x: 1.0, y: 2.0, width: 3.0, height: 20.0))
         precondition(splitter.accessibilityPerformIncrement())
         precondition(splitter.accessibilityPerformDecrement())
