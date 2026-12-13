@@ -1105,13 +1105,15 @@ final class StorageBridge {
         return NativeProjectionSourceSelection(value)
     }
 
-    func sourceHitTest(revision: UInt64, point: CGPoint, size: Float, maxWidth: Float) -> Int? {
-        var offset: UInt64 = 0
-        let status = yu_storage_session_source_hit_test(
-            handle, revision, Float(point.x), Float(point.y), size, maxWidth, &offset
+    func sourceHitTest(revision: UInt64, point: CGPoint, size: Float, maxWidth: Float)
+        -> (source: Int, affinity: UInt8, point: CGPoint)? {
+        var hit = YuStorageSourceHit()
+        let status = yu_storage_session_source_hit_geometry(
+            handle, revision, Float(point.x), Float(point.y), size, maxWidth, &hit
         )
-        guard status == StorageStatus.ok else { return nil }
-        return Int(exactly: offset)
+        guard status == StorageStatus.ok, hit.revision == revision,
+              let source = Int(exactly: hit.source_utf16), hit.x.isFinite, hit.y.isFinite else { return nil }
+        return (source, hit.affinity, CGPoint(x: CGFloat(hit.x), y: CGFloat(hit.y)))
     }
 
     func projectionHitTest(

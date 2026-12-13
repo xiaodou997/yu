@@ -313,6 +313,15 @@ typedef struct YuStorageProjectionSourceSelection {
     uint8_t affinity;
 } YuStorageProjectionSourceSelection;
 
+/* Canonical source position and snapped document-space caret coordinates. */
+typedef struct YuStorageSourceHit {
+    uint64_t revision;
+    uint64_t source_utf16;
+    float x;
+    float y;
+    uint8_t affinity;
+} YuStorageSourceHit;
+
 /* Revision-bound metrics-layout hit-test result. x/y are projection-local
  * layout coordinates, not screen coordinates. */
 typedef struct YuStorageProjectionHit {
@@ -799,6 +808,10 @@ int32_t yu_storage_session_source_hit_test(
     YuStorageSession *session, uint64_t expected_revision,
     float point_x, float point_y, float size, float max_width,
     uint64_t *output);
+int32_t yu_storage_session_source_hit_geometry(
+    YuStorageSession *session, uint64_t expected_revision,
+    float point_x, float point_y, float size, float max_width,
+    YuStorageSourceHit *output);
 int32_t yu_storage_session_composition_projection(
     YuStorageSession *session, uint64_t expected_revision,
     YuStorageCompositionProjection *output);

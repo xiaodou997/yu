@@ -487,6 +487,17 @@ pub struct YuStorageProjectionSourceSelection {
     pub affinity: u8,
 }
 
+/// Canonical source position and snapped document-space caret coordinates.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct YuStorageSourceHit {
+    pub revision: u64,
+    pub source_utf16: u64,
+    pub x: f32,
+    pub y: f32,
+    pub affinity: u8,
+}
+
 /// Revision-bound metrics-layout hit-test result. `x`/`y` are the snapped
 /// projection-local caret point returned by `yu-layout`; they are not screen
 /// coordinates and must be transformed by the native platform shell.
@@ -5861,7 +5872,7 @@ struct ShapedSourceHit {
     placed: yu_editor::SnapshotBlock,
     hit: yu_editor::BlockHit,
     line_height: f32,
-    source_utf16: u64,
+    geometry: YuStorageSourceHit,
 }
 
 // Both queries use the same shaped geometry and caret bias. Only consumers
@@ -5890,7 +5901,9 @@ fn macos_shaped_source_hit(
         .ok()
         .flatten()
         .ok_or(YU_STORAGE_INVALID_SELECTION)?;
-    if !hit.point().x().is_finite() || !placed.document_point(hit.point()).y().is_finite() {
+    // Include the block's content inset, e.g. the top padding of a code block.
+    let point = placed.document_point(hit.point());
+    if !point.x().is_finite() || !point.y().is_finite() {
         return Err(YU_STORAGE_EDITOR_ERROR);
     }
     let source_utf16 = snapshot
@@ -5902,7 +5915,16 @@ fn macos_shaped_source_hit(
         placed: placed.clone(),
         hit,
         line_height: metrics.line_height(),
-        source_utf16,
+        geometry: YuStorageSourceHit {
+            revision: expected_revision,
+            source_utf16,
+            x: point.x(),
+            y: point.y(),
+            affinity: affinity_to_ffi(match hit.bias() {
+                Bias::Before => CaretAffinity::Upstream,
+                Bias::After => CaretAffinity::Downstream,
+            }),
+        },
     })
 }
 
@@ -5920,13 +5942,48 @@ pub unsafe extern "C" fn yu_storage_session_source_hit_test(
     max_width: f32,
     output: *mut u64,
 ) -> i32 {
+    if session.is_null() || output.is_null() {
+        return YU_STORAGE_NULL_POINTER;
+    }
+    let mut geometry = YuStorageSourceHit::default();
+    // SAFETY: the caller owns the session and output; geometry lives through the call.
+    unsafe {
+        let status = yu_storage_session_source_hit_geometry(
+            session,
+            expected_revision,
+            point_x,
+            point_y,
+            size,
+            max_width,
+            &mut geometry,
+        );
+        *output = geometry.source_utf16;
+        status
+    }
+}
+
+/// Resolves the caret without materializing document-wide visual offsets.
+///
+/// # Safety
+/// `session` must be a live handle and `output` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yu_storage_session_source_hit_geometry(
+    session: *mut YuStorageSession,
+    expected_revision: u64,
+    point_x: f32,
+    point_y: f32,
+    size: f32,
+    max_width: f32,
+    output: *mut YuStorageSourceHit,
+) -> i32 {
     let Some(session) = (unsafe { session.as_mut() }) else {
         return YU_STORAGE_NULL_POINTER;
     };
-    let Some(output) = (unsafe { output.as_mut() }) else {
+    if output.is_null() {
         return YU_STORAGE_NULL_POINTER;
-    };
-    *output = 0;
+    }
+    // SAFETY: output was checked above and belongs to the caller.
+    unsafe { *output = YuStorageSourceHit::default() };
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (
@@ -5949,7 +6006,7 @@ pub unsafe extern "C" fn yu_storage_session_source_hit_test(
         max_width,
     ) {
         Ok(hit) => {
-            *output = hit.source_utf16;
+            unsafe { *output = hit.geometry };
             YU_STORAGE_OK
         }
         Err(status) => status,
@@ -6003,7 +6060,7 @@ pub unsafe extern "C" fn yu_storage_session_projection_hit_test(
             placed,
             hit,
             line_height,
-            source_utf16,
+            geometry,
         } = match macos_shaped_source_hit(
             session,
             expected_revision,
@@ -6092,17 +6149,12 @@ pub unsafe extern "C" fn yu_storage_session_projection_hit_test(
                 Ok(range) => range,
                 Err(status) => return status,
             };
-        let point = hit.point();
-        // 折回文档坐标要补回内容原点：local_y 进 hit_test 时减过它（代码块的
-        // 内容在盒里从上内边距起排），这里不补，返回的 caret y 比画出来的
-        // 光标高 5pt。
-        let document_y = placed.document_point(point).y();
         let line_base = (block.y() / line_height).floor().max(0.0) as u64;
         // SAFETY: output was checked for null and belongs to the caller.
         unsafe {
             *output = YuStorageProjectionHit {
-                revision: session.session.revision().get(),
-                source_utf16,
+                revision: geometry.revision,
+                source_utf16: geometry.source_utf16,
                 visual_utf16,
                 round_trip_source_utf16,
                 image_source_start_utf16,
@@ -6112,16 +6164,13 @@ pub unsafe extern "C" fn yu_storage_session_projection_hit_test(
                 navigation_target_start_utf16,
                 navigation_target_end_utf16,
                 line: line_base.saturating_add(hit.line() as u64),
-                x: point.x(),
-                y: document_y,
+                x: geometry.x,
+                y: geometry.y,
                 image_x,
                 image_y,
                 image_width,
                 image_height,
-                affinity: affinity_to_ffi(match hit.bias() {
-                    Bias::Before => CaretAffinity::Upstream,
-                    Bias::After => CaretAffinity::Downstream,
-                }),
+                affinity: geometry.affinity,
             };
         }
         YU_STORAGE_OK
@@ -12059,6 +12108,14 @@ mod tests {
         let source_hit = |x, y, output| unsafe {
             yu_storage_session_source_hit_test(raw, 0, x, y, 14.0, 150.0, output)
         };
+        let geometry_hit = |x, y, output| unsafe {
+            yu_storage_session_source_hit_geometry(raw, 0, x, y, 14.0, 150.0, output)
+        };
+        let mut geometry = YuStorageSourceHit::default();
+        assert_eq!(
+            geometry_hit(0.0, 0.0, ptr::null_mut()),
+            YU_STORAGE_NULL_POINTER
+        );
         let mut offset = u64::MAX;
         assert_eq!(
             source_hit(0.0, 0.0, ptr::null_mut()),
@@ -12080,6 +12137,7 @@ mod tests {
 
         for (x, y) in [(0.0, -1.0), (86.0, 4.0), (144.0, 42.0), (72.0, 450.0)] {
             assert_eq!(source_hit(x, y, &mut offset), YU_STORAGE_OK);
+            assert_eq!(geometry_hit(x, y, &mut geometry), YU_STORAGE_OK);
             let mut hit = YuStorageProjectionHit::default();
             assert_eq!(
                 unsafe {
@@ -12088,6 +12146,12 @@ mod tests {
                 YU_STORAGE_OK
             );
             assert_eq!(offset, hit.source_utf16);
+            assert_eq!(geometry.revision, hit.revision);
+            assert_eq!(geometry.source_utf16, hit.source_utf16);
+            assert_eq!(
+                (geometry.x, geometry.y, geometry.affinity),
+                (hit.x, hit.y, hit.affinity)
+            );
         }
         assert!(offset > 0);
         let mut result = YuStorageCommandResult::default();
@@ -12097,6 +12161,11 @@ mod tests {
         );
         assert_eq!(source_hit(0.0, 0.0, &mut offset), YU_STORAGE_STALE_REVISION);
         assert_eq!(offset, 0);
+        assert_eq!(
+            geometry_hit(0.0, 0.0, &mut geometry),
+            YU_STORAGE_STALE_REVISION
+        );
+        assert_eq!(geometry, YuStorageSourceHit::default());
 
         unsafe { yu_storage_session_destroy(raw) };
         fs::remove_file(path).expect("cleanup");

@@ -231,13 +231,13 @@ final class MacosSurfaceHostCoordinator {
            abs(anchor.scrollY - geometry.scrollY) < 0.5 { return }
 
         guard !isLiveScrolling, pendingCaretReveal == nil, geometry.scrollY > 0,
-              let hit = try? bridge.projectionHitTest(revision: bridge.revision,
+              let hit = bridge.sourceHitTest(revision: bridge.revision,
                 point: CGPoint(x: 0, y: max(geometry.scrollY - CGFloat(NativeTheme.spec(resolved: currentAppearance).top), 0)),
                 size: Float(geometry.size), maxWidth: Float(geometry.maxWidth)) else {
             readingAnchor = nil
             return
         }
-        readingAnchor = ReadingAnchor(revision: bridge.revision, source: hit.sourceUTF16,
+        readingAnchor = ReadingAnchor(revision: bridge.revision, source: UInt64(hit.source),
             affinity: hit.affinity, offset: geometry.scrollY - CGFloat(NativeTheme.spec(resolved: currentAppearance).top) - hit.point.y,
             scrollY: geometry.scrollY)
     }

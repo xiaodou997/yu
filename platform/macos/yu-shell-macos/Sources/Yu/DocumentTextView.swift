@@ -114,7 +114,6 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
     private var nativeMarkedRange = NSRange(location: NSNotFound, length: 0)
     private var synchronizingSelection = false
     private var visualCompositionGeneration: UInt64?
-    private var visualSelectionAnchor: Int?
     private var pointerSourceAnchor: (source: Int, revision: UInt64)?
     private var pointerUnitAnchor: (range: NSRange, paragraph: Bool, revision: UInt64)?
     private var tableSelectionAnchor: (source: Int, revision: UInt64)?
@@ -284,16 +283,24 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         return (visualOffset, sourceOffset, hit.affinity, hit.imageSourceRange, hit.imageBounds, hit.contentSourceRange, hit.navigationTarget)
     }
 
+    // Dragging and source selection only need the local caret and its affinity.
+    private func shapedSourceHit(at point: NSPoint) -> (source: Int, affinity: UInt8)? {
+        let revision = bridge.revision
+        guard let (size, width) = visualLayoutMetrics(),
+              let hit = bridge.sourceHitTest(revision: revision, point: point, size: size, maxWidth: width),
+              revision == bridge.revision else { return nil }
+        return (hit.source, hit.affinity)
+    }
+
     @discardableResult
     private func applyVisualPointerSelection(
         at point: NSPoint,
         extending: Bool
     ) -> Bool {
-        guard !bridge.composition.active, let hit = shapedVisualHit(at: point) else { return false }
-        if !extending || visualSelectionAnchor == nil {
+        guard !bridge.composition.active, let hit = shapedSourceHit(at: point) else { return false }
+        if !extending || pointerSourceAnchor == nil {
             let source = extending ? Int(bridge.selectionEndpoints.anchorUTF16) : hit.source
             pointerSourceAnchor = (source, bridge.revision)
-            visualSelectionAnchor = hit.offset
         }
         guard let anchor = pointerSourceAnchor, anchor.revision == bridge.revision else { return false }
         do {
@@ -304,14 +311,10 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         } catch { return false }
     }
 
-    /// 把一个视口坐标点换成源码偏移，再加一根光标。
-    ///
-    /// 走的是与拖选同一条视觉→源码的路（`projectionSourceSelection`），不是
-    /// AppKit 的 `characterIndexForInsertion`——后者认的是 TextKit 那份可丢弃
-    /// 的镜像，而语法标记被藏起来之后两者的偏移不是同一个（不变量 I6）。
+    /// Add the caret at the shaped source position, preserving its affinity.
     private func addCaretAtVisualPoint(_ point: NSPoint) -> Bool {
         guard !bridge.composition.active else { return false }
-        guard let hit = shapedVisualHit(at: point) else { return false }
+        guard let hit = shapedSourceHit(at: point) else { return false }
         return addCaret(atSource: hit.source, affinity: hit.affinity)
     }
 
@@ -938,7 +941,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         do {
             if try bridge.revealSourceRange(target) { postAccessibilityRefresh() }
             try bridge.setSelection(NSRange(location: target.location, length: 0))
-            visualSelectionAnchor = nil
+            pointerSourceAnchor = nil
             synchronizeProjection()
             postSelectionChanged()
             return true
@@ -1286,7 +1289,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
     /// same retained CoreText geometry used by ordinary pointer selection.
     @discardableResult
     func selectTableCellsAtVisualPoint(_ point: NSPoint, starting: Bool) -> Bool {
-        guard !bridge.composition.active, let hit = shapedVisualHit(at: point) else { return false }
+        guard !bridge.composition.active, let hit = shapedSourceHit(at: point) else { return false }
         // Keep the hit's source identity: empty cells may share one visual
         // offset, so a second visual-to-source conversion loses the cell.
         let anchor = starting ? (source: hit.source, revision: bridge.revision) : tableSelectionAnchor
@@ -1294,7 +1297,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         do {
             try bridge.selectTableCells(anchor: anchor.source, focus: hit.source, revision: anchor.revision)
             tableSelectionAnchor = anchor
-            visualSelectionAnchor = nil
+            pointerSourceAnchor = nil
             synchronizeProjection()
             postSelectionChanged()
             return true
@@ -1335,7 +1338,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
 
     @discardableResult
     private func selectPointerUnit(at point: NSPoint, clickCount: Int? = nil) -> Bool {
-        guard !bridge.composition.active, let hit = shapedVisualHit(at: point) else { return false }
+        guard !bridge.composition.active, let hit = shapedSourceHit(at: point) else { return false }
         let paragraph = clickCount.map { $0 >= 3 } ?? pointerUnitAnchor?.paragraph ?? false
         let character = clickedCharacterOffset(near: hit.source, point: point)
         guard let unit = pointerUnit(at: character, paragraph: paragraph) else { return false }
@@ -1347,7 +1350,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
                 anchorUTF16: UInt64(backward ? NSMaxRange(anchor.range) : anchor.range.location),
                 focusUTF16: UInt64(backward ? unit.location : max(NSMaxRange(anchor.range), NSMaxRange(unit))),
                 affinity: hit.affinity)
-            visualSelectionAnchor = nil
+            pointerSourceAnchor = nil
             synchronizeProjection()
             postSelectionChanged()
             return true
@@ -1389,7 +1392,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
            let header = try? bridge.disclosureHeader(at: content.location, expectedRevision: bridge.revision),
            header.range.location == content.location {
             if toggleDisclosure(at: content.location, revision: bridge.revision) {
-                visualSelectionAnchor = nil
+                pointerSourceAnchor = nil
                 taskCheckboxPointerConsumed = true
                 return
             }
@@ -1412,7 +1415,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
            event.clickCount == 1,
            !event.modifierFlags.contains(.shift),
            onTaskCheckboxPress?(visualPoint(for: event)) == true {
-            visualSelectionAnchor = nil
+            pointerSourceAnchor = nil
             taskCheckboxPointerConsumed = true
             return
         }
@@ -1425,7 +1428,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
                     "layout_width": visualLayoutMetrics()?.1 ?? 0, "dividers": dividers])
             }
             if began {
-                visualSelectionAnchor = nil
+                pointerSourceAnchor = nil
                 setTableResizeCursor(active: true)
                 return
             }
@@ -1437,7 +1440,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
            event.modifierFlags.contains(.option),
            !event.modifierFlags.contains(.shift),
            addCaretAtVisualPoint(visualPoint(for: event)) {
-            visualSelectionAnchor = nil
+            pointerSourceAnchor = nil
             return
         }
         if applyVisualPointerSelection(
@@ -1446,7 +1449,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         ) {
             return
         }
-        visualSelectionAnchor = nil
+        pointerSourceAnchor = nil
         super.mouseDown(with: event)
     }
 
@@ -1467,7 +1470,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
             setTableResizeCursor(active: true)
             return
         }
-        if visualSelectionAnchor != nil,
+        if pointerSourceAnchor != nil,
            applyVisualPointerSelection(
                at: visualPoint(for: event),
                extending: true
@@ -1491,8 +1494,8 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
             setTableResizeCursor(active: false)
             return
         }
-        if visualSelectionAnchor != nil {
-            visualSelectionAnchor = nil
+        if pointerSourceAnchor != nil {
+            pointerSourceAnchor = nil
             return
         }
         super.mouseUp(with: event)
@@ -1663,7 +1666,7 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
         do {
             try finishCompositionForClipboard()
             let local = convert(sender.draggingLocation, from: nil)
-            guard let hit = shapedVisualHit(at: NSPoint(x: local.x - contentOrigin.x,
+            guard let hit = shapedSourceHit(at: NSPoint(x: local.x - contentOrigin.x,
                 y: local.y - contentOrigin.y)) else { return false }
             let target = NativeSelectionEndpoints(YuStorageSelectionEndpoints(revision: bridge.revision,
                 anchor_utf16: UInt64(hit.source), focus_utf16: UInt64(hit.source), affinity: hit.affinity))
@@ -2338,8 +2341,8 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
             let revision = bridge.revision
             let top = NSPoint(x: 0, y: max(0, visibleRect.minY - contentOrigin.y))
             let bottom = NSPoint(x: max(1, bounds.width - 2 * contentOrigin.x), y: max(0, visibleRect.maxY - contentOrigin.y))
-            if let first = bridge.sourceHitTest(revision: revision, point: top, size: size, maxWidth: width),
-               let last = bridge.sourceHitTest(revision: revision, point: bottom, size: size, maxWidth: width),
+            if let first = bridge.sourceHitTest(revision: revision, point: top, size: size, maxWidth: width)?.source,
+               let last = bridge.sourceHitTest(revision: revision, point: bottom, size: size, maxWidth: width)?.source,
                bridge.revision == revision {
                 let start = max(0, min(first, last) - 256)
                 let end = min(canonicalSource.utf16.count, max(first, last) + 256)
