@@ -129,7 +129,36 @@ fn carets_that_collide_after_a_deletion_merge_into_one() {
         .set_carets(&[1, 2], 0)
         .delete_forward()
         .expect_source("a")
+        .expect_selections(&[(1, 1)])
+        .undo()
+        .expect_source("a-b")
+        .expect_selections(&[(1, 1), (2, 2)])
+        .redo()
+        .expect_source("a")
         .expect_selections(&[(1, 1)]);
+}
+
+#[test]
+fn adjacent_deletions_replay_with_the_rest_of_the_group() {
+    let mut scenario = EditorScenario::from_source("abcd");
+    scenario
+        .set_carets(&[0, 1], 1)
+        .delete_forward()
+        .expect_source("cd")
+        .delete_forward()
+        .delete_forward()
+        .expect_source("")
+        .expect_revision(Revision::new(3))
+        .undo()
+        .expect_source("abcd")
+        .expect_selections(&[(0, 0), (1, 1)])
+        .expect_primary_index(1)
+        .redo()
+        .expect_source("")
+        .expect_selections(&[(0, 0)])
+        .undo()
+        .expect_source("abcd")
+        .expect_primary_index(1);
 }
 
 /// 相邻的两段**非空**选区不能被并掉：`aa` 在 `aaaa` 里的两处匹配就是这个

@@ -78,32 +78,34 @@ impl Transaction {
         validate_edits(&edits, source)?;
 
         let mut changes = Vec::with_capacity(edits.len());
-        let mut inverse_edits = Vec::with_capacity(edits.len());
         let mut delta = 0_i128;
 
         for edit in &edits {
-            let start =
-                usize::try_from(edit.range.start()).map_err(|_| EditError::OffsetOverflow)?;
-            let end = usize::try_from(edit.range.end()).map_err(|_| EditError::OffsetOverflow)?;
-            let deleted: Arc<str> = Arc::from(source.slice(start..end));
-
             let new_start_value = i128::from(edit.range.start().get()) + delta;
-            let new_end_value = new_start_value
-                + i128::try_from(edit.insert.len()).map_err(|_| EditError::OffsetOverflow)?;
+            let inserted_len =
+                i128::try_from(edit.insert.len()).map_err(|_| EditError::OffsetOverflow)?;
             let new_start = offset_from_i128(new_start_value)?;
-            let new_end = offset_from_i128(new_end_value)?;
+            let new_end = offset_from_i128(new_start_value + inserted_len)?;
             let new_range = TextRange::new(new_start, new_end).ok_or(EditError::OffsetOverflow)?;
 
             changes.push(TextChange {
                 old_range: edit.range,
                 new_range,
             });
-            inverse_edits.push(Edit::new(new_range, deleted));
+            delta += inserted_len - i128::from(edit.range.len());
+        }
 
-            let old_len = i128::from(edit.range.len());
-            let inserted_len =
-                i128::try_from(edit.insert.len()).map_err(|_| EditError::OffsetOverflow)?;
-            delta += inserted_len - old_len;
+        // Adjacent deletions collapse to one insertion point. Read their original
+        // bytes together so the inverse is valid without merging forward changes.
+        let mut inverse_edits = Vec::with_capacity(changes.len());
+        for run in changes.chunk_by(|a, b| a.new_range.is_empty() && a.new_range == b.new_range) {
+            let first = run[0];
+            let last = run[run.len() - 1];
+            let start =
+                usize::try_from(first.old_range.start()).map_err(|_| EditError::OffsetOverflow)?;
+            let end =
+                usize::try_from(last.old_range.end()).map_err(|_| EditError::OffsetOverflow)?;
+            inverse_edits.push(Edit::new(first.new_range, source.slice(start..end)));
         }
 
         Ok(PreparedTransaction {
@@ -401,6 +403,36 @@ mod tests {
             .apply(applied.inverse())
             .expect("inverse transaction should apply");
         assert_eq!(buffer.snapshot().as_str(), "hello world");
+    }
+
+    #[test]
+    fn adjacent_deletions_keep_forward_changes_but_share_inverse_insertions() {
+        let mut buffer = TextBuffer::new("羽🙂ab中!");
+        let transaction = Transaction::new(
+            buffer.revision(),
+            [
+                Edit::new(range(9, 12), ""),
+                Edit::new(range(7, 8), "X"),
+                Edit::new(range(3, 7), ""),
+                Edit::new(range(0, 3), ""),
+                Edit::new(range(8, 9), ""),
+            ],
+        );
+        let applied = buffer.apply(&transaction).expect("valid adjacent edits");
+        assert_eq!(applied.change_set().changes().len(), 5);
+        assert_eq!(buffer.snapshot().as_str(), "X!");
+        assert_eq!(
+            applied.inverse().edits(),
+            &[
+                Edit::new(range(0, 0), "羽🙂"),
+                Edit::new(range(0, 1), "a"),
+                Edit::new(range(1, 1), "b中"),
+            ]
+        );
+        let undone = buffer.apply(applied.inverse()).expect("undo");
+        assert_eq!(buffer.snapshot().as_str(), "羽🙂ab中!");
+        buffer.apply(undone.inverse()).expect("redo");
+        assert_eq!(buffer.snapshot().as_str(), "X!");
     }
 
     #[test]
