@@ -56,6 +56,7 @@ void yu_metal_notify_frame_work_ready(void) {
     uint64_t acquisitionGeneration;
     uint64_t submittedSerial;
     uint64_t presentedSerial;
+    BOOL presentationWakeRequested;
     uint64_t droppedSerial;
     uint64_t droppedGeneration;
     CFTimeInterval latestPresentedTime;
@@ -63,7 +64,7 @@ void yu_metal_notify_frame_work_ready(void) {
 - (id<CAMetalDrawable>)takeReadyDrawable;
 - (void)trackPresentation:(id<CAMetalDrawable>)drawable;
 - (uint64_t)beginPresentation;
-- (void)didPresentSerial:(uint64_t)serial atTime:(CFTimeInterval)time;
+- (BOOL)didPresentSerial:(uint64_t)serial atTime:(CFTimeInterval)time;
 - (BOOL)hasPresentedLatest;
 - (BOOL)needsPresentationRecovery;
 - (BOOL)recordDroppedSerial:(uint64_t)serial generation:(uint64_t)generation;
@@ -100,19 +101,33 @@ void yu_metal_notify_frame_work_ready(void) {
             }
             return;
         }
-        [self didPresentSerial:serial atTime:presented.presentedTime];
+        if ([self didPresentSerial:serial atTime:presented.presentedTime]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @synchronized (self) {
+                    if (!acquisitionEnabled || acquisitionGeneration != generation
+                        || submittedSerial != serial) return;
+                }
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:@"YuRenderPresentationReady" object:self];
+            });
+        }
     }];
 }
 - (uint64_t)beginPresentation {
-    @synchronized (self) { return ++submittedSerial; }
-}
-- (void)didPresentSerial:(uint64_t)serial atTime:(CFTimeInterval)time {
-    if (!isfinite(time) || time <= 0) return;
     @synchronized (self) {
-        if (serial > presentedSerial) {
-            presentedSerial = serial;
-            latestPresentedTime = time;
-        }
+        presentationWakeRequested = NO;
+        return ++submittedSerial;
+    }
+}
+- (BOOL)didPresentSerial:(uint64_t)serial atTime:(CFTimeInterval)time {
+    if (!isfinite(time) || time <= 0) return NO;
+    @synchronized (self) {
+        if (serial <= presentedSerial) return NO;
+        presentedSerial = serial;
+        latestPresentedTime = time;
+        if (serial != submittedSerial || !presentationWakeRequested) return NO;
+        presentationWakeRequested = NO;
+        return YES;
     }
 }
 - (BOOL)recordDroppedSerial:(uint64_t)serial generation:(uint64_t)generation {
@@ -137,7 +152,11 @@ void yu_metal_notify_frame_work_ready(void) {
 }
 - (CFTimeInterval)latestPresentationTime {
     @synchronized (self) {
-        return submittedSerial != 0 && presentedSerial == submittedSerial ? latestPresentedTime : 0;
+        if (submittedSerial != 0 && presentedSerial == submittedSerial) return latestPresentedTime;
+        // Arm and read under the same lock so a late presentation cannot be
+        // lost between a query and its wait. No wake for unqueried frames.
+        presentationWakeRequested = acquisitionEnabled && submittedSerial != 0;
+        return 0;
     }
 }
 - (id<CAMetalDrawable>)acquireDrawable {
@@ -147,6 +166,7 @@ void yu_metal_notify_frame_work_ready(void) {
     id<CAMetalDrawable> previous;
     @synchronized (self) {
         acquisitionGeneration += 1;
+        presentationWakeRequested = NO;
         previous = readyDrawable;
         readyDrawable = nil;
     }
@@ -578,22 +598,31 @@ void yu_metal_destroy_appkit_probe_host(void *host_ptr) {
 int yu_metal_presentation_serial_self_check(void) {
     @autoreleasepool {
         YuMetalLayer *layer = [YuMetalLayer layer];
+        [layer setAcquisitionEnabled:YES];
         if ([layer hasPresentedLatest]) return 0;
         uint64_t first = [layer beginPresentation];
         if ([layer hasPresentedLatest]) return 0;
         uint64_t second = [layer beginPresentation];
-        [layer didPresentSerial:first atTime:1.25];
+        if ([layer didPresentSerial:first atTime:1.25]) return 0;
         if ([layer hasPresentedLatest]) return 0;
-        [layer didPresentSerial:second atTime:0];
+        if ([layer didPresentSerial:second atTime:0]) return 0;
         if ([layer hasPresentedLatest]) return 0;
-        [layer didPresentSerial:second atTime:2.5];
+        if (![layer didPresentSerial:second atTime:2.5]) return 0;
+        if ([layer didPresentSerial:second atTime:3.0]) return 0;
         if (![layer hasPresentedLatest]) return 0;
         if ([layer latestPresentationTime] != 2.5) return 0;
         [layer didPresentSerial:first atTime:3.0];
         if (![layer hasPresentedLatest]) return 0;
         if ([layer latestPresentationTime] != 2.5) return 0;
-        [layer beginPresentation];
-        return ![layer hasPresentedLatest];
+        uint64_t third = [layer beginPresentation];
+        if ([layer hasPresentedLatest]) return 0;
+        uint64_t fourth = [layer beginPresentation];
+        if ([layer didPresentSerial:third atTime:4.0]) return 0;
+        if ([layer didPresentSerial:fourth atTime:5.0]) return 0;
+        uint64_t fifth = [layer beginPresentation];
+        if ([layer latestPresentationTime] != 0) return 0;
+        [layer invalidateReadyDrawable];
+        return ![layer didPresentSerial:fifth atTime:6.0];
     }
 }
 

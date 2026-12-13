@@ -1038,7 +1038,8 @@ impl fmt::Debug for MetalSurface {
 
 impl MetalSurface {
     /// Monotonic CoreAnimation time of the latest submitted drawable, or zero
-    /// until that exact submission has actually been presented.
+    /// until that exact submission has actually been presented. A pending
+    /// query requests one native wake if that drawable later reaches the display.
     pub fn latest_presentation_time(&self) -> f64 {
         #[cfg(target_os = "macos")]
         return unsafe { native::yu_metal_layer_presentation_time(self.raw_layer.as_ptr()) };

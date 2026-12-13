@@ -264,8 +264,13 @@ final class MacosSurfaceHostCoordinator {
     private var frameWakeGate = FrameWakeGate()
     private var pendingSubmitIntent = FrameSubmitIntent()
     private var presentationRetry: DispatchWorkItem?
-    private var layoutRefinement: DispatchWorkItem?
+    private enum LayoutRefinement {
+        case delayed(DispatchWorkItem)
+        case waitingForPresentation(UInt64)
+    }
+    private var layoutRefinement: LayoutRefinement?
     private var frameWorkReadyObserver: NSObjectProtocol?
+    private var presentationReadyObserver: NSObjectProtocol?
     private var presentationDroppedObserver: NSObjectProtocol?
     private var presentationRecoveryBudget = FramePresentationRecoveryBudget()
     private var calendarObservers: [(NotificationCenter, NSObjectProtocol)] = []
@@ -348,8 +353,7 @@ final class MacosSurfaceHostCoordinator {
             guard let self, let window = notification.object as? NSWindow,
                   window === self.surfaceView?.window else { return }
             self.calendarWakeup.cancel()
-            self.layoutRefinement?.cancel()
-            self.layoutRefinement = nil
+            self.cancelLayoutRefinement()
             if self.isAttached, window.occlusionState.contains(.visible) {
                 self.bridge.invalidateRenderCalendar()
                 self.enqueueSubmit(immediate: false, force: true, resetRefreshBudget: true)
@@ -363,6 +367,14 @@ final class MacosSurfaceHostCoordinator {
             self.presentationRetry = nil
             self.recordMetric("work_ready_notification")
             self.enqueueSubmit(immediate: !self.isLiveScrolling, force: false, resetRefreshBudget: false)
+        }
+        presentationReadyObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("YuRenderPresentationReady"), object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let self, let layer = notification.object as? CALayer,
+                  self.surfaceView?.layer === layer,
+                  case .waitingForPresentation(let serial) = self.layoutRefinement else { return }
+            self.refineLayoutIfPresented(serial: serial)
         }
         presentationDroppedObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("YuRenderPresentationDropped"), object: nil, queue: .main
@@ -402,6 +414,9 @@ final class MacosSurfaceHostCoordinator {
         }
         if let frameWorkReadyObserver {
             NotificationCenter.default.removeObserver(frameWorkReadyObserver)
+        }
+        if let presentationReadyObserver {
+            NotificationCenter.default.removeObserver(presentationReadyObserver)
         }
         if let presentationDroppedObserver {
             NotificationCenter.default.removeObserver(presentationDroppedObserver)
@@ -622,8 +637,7 @@ final class MacosSurfaceHostCoordinator {
             presentationRecoveryPacer.stop()
             presentationRecoveryBudget.reset()
             imageRefreshAttempts = 0
-            layoutRefinement?.cancel()
-            layoutRefinement = nil
+            cancelLayoutRefinement()
         }
         pendingSubmitIntent.merge(force: force)
         scrollMetrics.requested &+= 1
@@ -694,27 +708,35 @@ final class MacosSurfaceHostCoordinator {
         imageRefreshAttempts = 0
     }
 
-    /// Distant measurements must not supersede the first visible publication
-    /// before it reaches the display. Retain only one revision/serial-bound
-    /// follow-up, and do no offscreen polling after occlusion or minimization.
-    private func scheduleLayoutRefinement(serial: UInt64, delay: DispatchTimeInterval = .milliseconds(32)) {
-        layoutRefinement?.cancel()
+    private func cancelLayoutRefinement() {
+        if case .delayed(let work) = layoutRefinement { work.cancel() }
+        layoutRefinement = nil
+    }
+
+    /// Keep the initial delay so input wins over distant layout work. A late
+    /// drawable wakes us once through the layer, even if the display stalls.
+    private func scheduleLayoutRefinement(serial: UInt64) {
         let token = scheduleToken
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.scheduleToken == token else { return }
-            self.layoutRefinement = nil
-            guard self.isAttached, !self.isLiveScrolling,
-                  self.lastSnapshot?.frameSerial == serial,
-                  self.lastSnapshot?.layoutPending == true,
-                  self.surfaceView?.window?.occlusionState.contains(.visible) == true else { return }
-            guard self.hasCurrentFrame(requirePresented: true) else {
-                self.scheduleLayoutRefinement(serial: serial, delay: self.liveScrollFrameInterval)
-                return
-            }
-            self.enqueueSubmit(immediate: false, force: true, resetRefreshBudget: false)
+            self.refineLayoutIfPresented(serial: serial)
         }
-        layoutRefinement = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        layoutRefinement = .delayed(work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(32), execute: work)
+    }
+
+    private func refineLayoutIfPresented(serial: UInt64) {
+        layoutRefinement = nil
+        guard isAttached, !isLiveScrolling,
+              lastSnapshot?.frameSerial == serial, lastSnapshot?.layoutPending == true,
+              surfaceView?.window?.occlusionState.contains(.visible) == true else { return }
+        // The notification is only a wake-up. Recheck the complete Rust frame
+        // identity and a positive presentation time before advancing layout.
+        guard hasCurrentFrame(requirePresented: true) else {
+            layoutRefinement = .waitingForPresentation(serial)
+            return
+        }
+        enqueueSubmit(immediate: false, force: true, resetRefreshBudget: false)
     }
 
     /// Bounded backoff for failed resources. In-flight workers wake this host
@@ -1366,8 +1388,7 @@ final class MacosSurfaceHostCoordinator {
             recordMetric("surface_ready", fields: "max_fps=\(surfaceView.window?.screen?.maximumFramesPerSecond ?? 0) scale=\(geometry.scale) width=\(surfaceView.window?.frame.width ?? 0) height=\(surfaceView.window?.frame.height ?? 0)")
         }
         lastSnapshot = snapshot
-        layoutRefinement?.cancel()
-        layoutRefinement = nil
+        cancelLayoutRefinement()
         if snapshot.layoutPending && !isLiveScrolling {
             scheduleLayoutRefinement(serial: snapshot.frameSerial)
         }
@@ -1451,8 +1472,7 @@ final class MacosSurfaceHostCoordinator {
         presentationRecoveryBudget.reset()
         calendarWakeup.cancel()
         caretRevealGeneration &+= 1
-        layoutRefinement?.cancel()
-        layoutRefinement = nil
+        cancelLayoutRefinement()
         readingAnchor = nil
         pendingCaretReveal = nil
         if isLiveScrolling { recordMetric("live_end") }
