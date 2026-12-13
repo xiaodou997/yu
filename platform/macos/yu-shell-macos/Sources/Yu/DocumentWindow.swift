@@ -94,6 +94,7 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
     private var surfaceBoundsObserver: NSObjectProtocol?
     private var surfaceFrameObserver: NSObjectProtocol?
     private var scrollLifecycleObservers: [NSObjectProtocol] = []
+    private var scrollSpellingPending = false
     private weak var documentScrollView: NSScrollView?
     private weak var documentSplitView: NSSplitView?
     private var chromeTopConstraint: NSLayoutConstraint?
@@ -120,6 +121,7 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
             self.updateStatus()
         }
         surfaceCoordinator.onSurfaceStateChange = { [weak self] in
+            self?.flushScrollSpelling()
             self?.textView.refreshTableResizeAccessibility()
             self?.syncSourceGlyphVisibility()
             DispatchQueue.main.async { [weak self] in self?.textView.refreshSelectedImageInteraction() }
@@ -399,7 +401,11 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
         ) { [weak self] _ in
             self?.syncSurfaceGeometry()
             self?.surfaceCoordinator.noteBoundsEvent()
-            self?.textView.scheduleSpellingCheck()
+            if self?.surfaceCoordinator.isLiveScrolling == true {
+                self?.scrollSpellingPending = true
+            } else {
+                self?.textView.scheduleSpellingCheck()
+            }
             self?.textView.inputContext?.invalidateCharacterCoordinates()
             self?.scheduleVisualSubmit()
             self?.syncSourceGlyphVisibility()
@@ -426,9 +432,11 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
                 self?.scheduleVisualSubmit()
             }),
             (NSScrollView.didEndLiveScrollNotification, { [weak self] in
-                self?.view.window?.invalidateRestorableState()
-                self?.surfaceCoordinator.endLiveScroll()
-                self?.scheduleVisualSubmit()
+                guard let self else { return }
+                self.view.window?.invalidateRestorableState()
+                self.surfaceCoordinator.endLiveScroll()
+                if !self.surfaceCoordinator.isLiveScrolling { self.flushScrollSpelling() }
+                self.scheduleVisualSubmit()
             }),
         ]
         scrollLifecycleObservers = notifications.map { name, handler in
@@ -834,6 +842,14 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
 
     var outlineIsVisible: Bool { !sidebarHidden && sidebarTabs.selectedSegment == 1 }
 
+    /// Several scroll positions may be superseded before the next frame.
+    /// Use the latest bounds after submission, or at gesture end if Metal is busy.
+    private func flushScrollSpelling() {
+        guard scrollSpellingPending else { return }
+        scrollSpellingPending = false
+        textView.scheduleSpellingCheck()
+    }
+
     private func syncSurfaceGeometry() {
         guard let scrollView = documentScrollView else { return }
         let viewportFrame = view.convert(scrollView.contentView.frame, from: scrollView)
@@ -1162,6 +1178,7 @@ final class DocumentViewController: NSViewController, NSMenuItemValidation, NSTo
     }
 
     func detachSurfaceHost() {
+        scrollSpellingPending = false
         htmlExport?.cancelAndClose()
         printing?.cancelAndClose()
         surfaceCoordinator.detach()
