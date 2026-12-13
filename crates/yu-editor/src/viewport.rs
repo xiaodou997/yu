@@ -1239,9 +1239,12 @@ mod tests {
         assert!(!viewport.set_block_height(0, 0.0).expect("positive zero"));
         assert_eq!(viewport.geometry_generation(), generation);
         assert_eq!(viewport.entries[0].height.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(viewport.heights.height(0).unwrap().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(viewport.heights.height(0).map(f32::to_bits), Some(0.0_f32.to_bits()));
         assert_eq!(snapshot.entries[0].height.to_bits(), (-0.0_f32).to_bits());
-        assert_eq!(snapshot.heights.height(0).unwrap().to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(
+            snapshot.heights.height(0).map(f32::to_bits),
+            Some((-0.0_f32).to_bits())
+        );
         let mut expected = snapshot.height_index().clone();
         expected.set(0, 0.0).expect("direct index update");
         assert_eq!(viewport.height_index(), &expected);
