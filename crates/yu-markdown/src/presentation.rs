@@ -49,6 +49,12 @@ impl PresentationTree {
         let mut result = Self::default();
         if let Some(tree) = tree {
             result.footnotes = crate::FootnoteIndex::from_syntax(tree, source);
+            // Allocate for the document and its known top-level blocks in one
+            // step. Nested containers and intentional blank paragraphs can grow it.
+            if tree.kind() == NodeKind::Document {
+                result.nodes.reserve_exact(tree.child_count() + 1);
+                result.leaves.reserve_exact(tree.child_count());
+            }
             result.append(tree, 0, None, source);
             result.append_empty_paragraphs(source);
         }
