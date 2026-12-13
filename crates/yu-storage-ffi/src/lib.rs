@@ -5856,6 +5856,106 @@ fn macos_query_layout_snapshot(
     .map_err(status_from_editor_error)
 }
 
+#[cfg(target_os = "macos")]
+struct ShapedSourceHit {
+    placed: yu_editor::SnapshotBlock,
+    hit: yu_editor::BlockHit,
+    line_height: f32,
+    source_utf16: u64,
+}
+
+// Both queries use the same shaped geometry and caret bias. Only consumers
+// of visual coordinates need to assemble the document-wide visual projection.
+#[cfg(target_os = "macos")]
+fn macos_shaped_source_hit(
+    session: &mut YuStorageSession,
+    expected_revision: u64,
+    point_x: f32,
+    point_y: f32,
+    size: f32,
+    max_width: f32,
+) -> Result<ShapedSourceHit, i32> {
+    validate_revision(&session.session, expected_revision)?;
+    if !point_x.is_finite() || !point_y.is_finite() {
+        return Err(YU_STORAGE_EDITOR_ERROR);
+    }
+    let theme = session.session.viewport_config().layout().theme();
+    let (shaper, metrics, _) = macos_query_text_layout(session, size, max_width, theme)?;
+    macos_publish_viewport_config(session, max_width, metrics, theme)?;
+    let query_y = point_y.max(0.0);
+    let viewport = ViewportSpan::new(query_y, metrics.line_height());
+    let snapshot = macos_query_layout_snapshot(session, viewport, &shaper)?;
+    let (placed, hit) = snapshot
+        .hit_test(LayoutPoint::new(point_x, query_y))
+        .ok()
+        .flatten()
+        .ok_or(YU_STORAGE_INVALID_SELECTION)?;
+    if !hit.point().x().is_finite() || !placed.document_point(hit.point()).y().is_finite() {
+        return Err(YU_STORAGE_EDITOR_ERROR);
+    }
+    let source_utf16 = snapshot
+        .source()
+        .utf16_offset(hit.source())
+        .map_err(|_| YU_STORAGE_INVALID_SELECTION)?
+        .get();
+    Ok(ShapedSourceHit {
+        placed: placed.clone(),
+        hit,
+        line_height: metrics.line_height(),
+        source_utf16,
+    })
+}
+
+/// Returns only the canonical UTF-16 position at a document-space point.
+///
+/// # Safety
+/// `session` must be a live handle and `output` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yu_storage_session_source_hit_test(
+    session: *mut YuStorageSession,
+    expected_revision: u64,
+    point_x: f32,
+    point_y: f32,
+    size: f32,
+    max_width: f32,
+    output: *mut u64,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return YU_STORAGE_NULL_POINTER;
+    };
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return YU_STORAGE_NULL_POINTER;
+    };
+    *output = 0;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            session,
+            expected_revision,
+            point_x,
+            point_y,
+            size,
+            max_width,
+        );
+        YU_STORAGE_SHAPER_UNAVAILABLE
+    }
+    #[cfg(target_os = "macos")]
+    match macos_shaped_source_hit(
+        session,
+        expected_revision,
+        point_x,
+        point_y,
+        size,
+        max_width,
+    ) {
+        Ok(hit) => {
+            *output = hit.source_utf16;
+            YU_STORAGE_OK
+        }
+        Err(status) => status,
+    }
+}
+
 /// Resolves a document-space point through the current shaped block
 /// layout. The endpoint is Revision-bound and uses the same published
 /// viewport metrics as the native surface; it never asks the Swift/AppKit
@@ -5899,45 +5999,21 @@ pub unsafe extern "C" fn yu_storage_session_projection_hit_test(
 
     #[cfg(target_os = "macos")]
     {
-        if let Err(status) = validate_revision(&session.session, expected_revision) {
-            return status;
-        }
-        if !point_x.is_finite()
-            || !point_y.is_finite()
-            || !size.is_finite()
-            || size <= 0.0
-            || !max_width.is_finite()
-            || max_width <= 0.0
-        {
-            return YU_STORAGE_EDITOR_ERROR;
-        }
-        let (shaper, metrics, _layout_config) = match macos_query_text_layout(
+        let ShapedSourceHit {
+            placed,
+            hit,
+            line_height,
+            source_utf16,
+        } = match macos_shaped_source_hit(
             session,
+            expected_revision,
+            point_x,
+            point_y,
             size,
             max_width,
-            session.session.viewport_config().layout().theme(),
         ) {
-            Ok(layout) => layout,
+            Ok(hit) => hit,
             Err(status) => return status,
-        };
-        if let Err(status) = macos_publish_viewport_config(
-            session,
-            max_width,
-            metrics,
-            session.session.viewport_config().layout().theme(),
-        ) {
-            return status;
-        }
-
-        let query_y = point_y.max(0.0);
-        let viewport = ViewportSpan::new(query_y, metrics.line_height());
-        let snapshot = match macos_query_layout_snapshot(session, viewport, &shaper) {
-            Ok(snapshot) => snapshot,
-            Err(status) => return status,
-        };
-        let (placed, hit) = match snapshot.hit_test(LayoutPoint::new(point_x, query_y)) {
-            Ok(Some(hit)) => hit,
-            _ => return YU_STORAGE_INVALID_SELECTION,
         };
         let block = placed.metadata();
         let projection = match session.session.visual_text_for_visual_state() {
@@ -5957,10 +6033,6 @@ pub unsafe extern "C" fn yu_storage_session_projection_hit_test(
             Err(_) => return YU_STORAGE_INVALID_SELECTION,
         };
         let source = session.session.snapshot();
-        let source_utf16 = match source.utf16_offset(hit.source()) {
-            Ok(offset) => offset.get(),
-            Err(_) => return YU_STORAGE_INVALID_SELECTION,
-        };
         let round_trip_source_utf16 = match source.utf16_offset(round_trip_source) {
             Ok(offset) => offset.get(),
             Err(_) => return YU_STORAGE_INVALID_SELECTION,
@@ -6025,10 +6097,7 @@ pub unsafe extern "C" fn yu_storage_session_projection_hit_test(
         // 内容在盒里从上内边距起排），这里不补，返回的 caret y 比画出来的
         // 光标高 5pt。
         let document_y = placed.document_point(point).y();
-        if !point.x().is_finite() || !document_y.is_finite() {
-            return YU_STORAGE_EDITOR_ERROR;
-        }
-        let line_base = (block.y() / metrics.line_height()).floor().max(0.0) as u64;
+        let line_base = (block.y() / line_height).floor().max(0.0) as u64;
         // SAFETY: output was checked for null and belongs to the caller.
         unsafe {
             *output = YuStorageProjectionHit {
@@ -11969,6 +12038,65 @@ mod tests {
             },
             YU_STORAGE_STALE_REVISION
         );
+
+        unsafe { yu_storage_session_destroy(raw) };
+        fs::remove_file(path).expect("cleanup");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ffi_macos_source_hits_match_projection_without_decorating_the_document() {
+        let path = std::env::temp_dir().join(format!("yu-source-hit-{}.md", temp_id()));
+        let text = "before **粗体🙂** e\u{301} [after](url) and wrapping text\r\n\r\n".repeat(128);
+        fs::write(&path, text).expect("fixture");
+        let bytes = path.to_string_lossy();
+        let mut raw = ptr::null_mut();
+        assert_eq!(
+            unsafe { yu_storage_session_open(bytes.as_ptr(), bytes.len(), &mut raw) },
+            YU_STORAGE_OK
+        );
+
+        let source_hit = |x, y, output| unsafe {
+            yu_storage_session_source_hit_test(raw, 0, x, y, 14.0, 150.0, output)
+        };
+        let mut offset = u64::MAX;
+        assert_eq!(
+            source_hit(0.0, 0.0, ptr::null_mut()),
+            YU_STORAGE_NULL_POINTER
+        );
+        assert_eq!(
+            source_hit(f32::NAN, 0.0, &mut offset),
+            YU_STORAGE_EDITOR_ERROR
+        );
+        assert_eq!(offset, 0);
+        assert_eq!(source_hit(0.0, -1.0, &mut offset), YU_STORAGE_OK);
+        assert_eq!(offset, 0);
+        {
+            let editor = unsafe { &*raw }.session.document().editor();
+            assert!(
+                editor.decoration_cache_stats().builds() < editor.markdown().blocks().len() as u64
+            );
+        }
+
+        for (x, y) in [(0.0, -1.0), (86.0, 4.0), (144.0, 42.0), (72.0, 450.0)] {
+            assert_eq!(source_hit(x, y, &mut offset), YU_STORAGE_OK);
+            let mut hit = YuStorageProjectionHit::default();
+            assert_eq!(
+                unsafe {
+                    yu_storage_session_projection_hit_test(raw, 0, x, y, 14.0, 150.0, &mut hit)
+                },
+                YU_STORAGE_OK
+            );
+            assert_eq!(offset, hit.source_utf16);
+        }
+        assert!(offset > 0);
+        let mut result = YuStorageCommandResult::default();
+        assert_eq!(
+            unsafe { yu_storage_session_insert_text(raw, 0, b"!".as_ptr(), 1, &mut result) },
+            YU_STORAGE_OK
+        );
+        assert_eq!(source_hit(0.0, 0.0, &mut offset), YU_STORAGE_STALE_REVISION);
+        assert_eq!(offset, 0);
 
         unsafe { yu_storage_session_destroy(raw) };
         fs::remove_file(path).expect("cleanup");

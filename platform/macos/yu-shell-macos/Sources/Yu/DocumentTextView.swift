@@ -2335,18 +2335,23 @@ final class DocumentTextView: NSView, NSTextInputClient, NSMenuItemValidation {
     }
 
     func scheduleSpellingCheck() {
+        let enabled = NativeWritingPreferences.shared.spellingEnabled
         var visible: NSRange?
-        if NativeWritingPreferences.shared.spellingEnabled, window != nil, !bridge.composition.active, visibleRect.height > 0 {
+        if enabled, window != nil, !bridge.composition.active, visibleRect.height > 0,
+           let (size, width) = visualLayoutMetrics() {
+            let revision = bridge.revision
             let top = NSPoint(x: 0, y: max(0, visibleRect.minY - contentOrigin.y))
             let bottom = NSPoint(x: max(1, bounds.width - 2 * contentOrigin.x), y: max(0, visibleRect.maxY - contentOrigin.y))
-            if let first = shapedVisualHit(at: top)?.source, let last = shapedVisualHit(at: bottom)?.source {
+            if let first = bridge.sourceHitTest(revision: revision, point: top, size: size, maxWidth: width),
+               let last = bridge.sourceHitTest(revision: revision, point: bottom, size: size, maxWidth: width),
+               bridge.revision == revision {
                 let start = max(0, min(first, last) - 256)
                 let end = min(canonicalSource.utf16.count, max(first, last) + 256)
                 visible = NSRange(location: start, length: max(0, end - start))
             }
         }
         spellingCoordinator.update(source: canonicalSource, visible: visible,
-            focus: Int(bridge.selectionEndpoints.focusUTF16), enabled: NativeWritingPreferences.shared.spellingEnabled)
+            focus: Int(bridge.selectionEndpoints.focusUTF16), enabled: enabled)
     }
 
     private func stringValue(_ value: Any) -> String {

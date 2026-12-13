@@ -793,6 +793,12 @@ int32_t yu_storage_session_projection_hit_test(
     YuStorageSession *session, uint64_t expected_revision,
     float point_x, float point_y, float size, float max_width,
     YuStorageProjectionHit *output);
+/* Same shaped hit, returning only the canonical UTF-16 source offset.
+ * No document-wide visual projection is needed for this query. */
+int32_t yu_storage_session_source_hit_test(
+    YuStorageSession *session, uint64_t expected_revision,
+    float point_x, float point_y, float size, float max_width,
+    uint64_t *output);
 int32_t yu_storage_session_composition_projection(
     YuStorageSession *session, uint64_t expected_revision,
     YuStorageCompositionProjection *output);
