@@ -19,10 +19,9 @@ impl EditorDocument {
             return None;
         }
         let snapshot = self.snapshot();
-        let text = snapshot
-            .as_str()
-            .get(range.start().get() as usize..range.end().get() as usize)?;
-        (!text.contains(['\r', '\n', '\0'])).then(|| text.to_owned())
+        snapshot.utf16_offset(range.end()).ok()?;
+        let text = read_source_range(&snapshot, range).ok()?;
+        (!text.contains(['\r', '\n', '\0'])).then_some(text)
     }
 
     /// Replace the exact current match, or all non-overlapping matches.
