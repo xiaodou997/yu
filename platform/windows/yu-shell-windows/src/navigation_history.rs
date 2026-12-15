@@ -146,7 +146,7 @@ mod registry {
                 return Ok(Self::default());
             }
             checked(status)?;
-            if bytes < 4 || bytes as usize > MAX_UNITS * 2 || bytes % 2 != 0 {
+            if bytes < 4 || bytes as usize > MAX_UNITS * 2 || !bytes.is_multiple_of(2) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let mut data = vec![0u16; bytes as usize / 2];
@@ -161,7 +161,7 @@ mod registry {
                     Some(&mut bytes),
                 )
             })?;
-            if bytes as usize > data.len() * 2 || bytes % 2 != 0 {
+            if bytes as usize > data.len() * 2 || !bytes.is_multiple_of(2) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             data.truncate(bytes as usize / 2);

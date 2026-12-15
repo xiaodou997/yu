@@ -276,6 +276,21 @@ struct CodeBlockRow {
     copied: bool,
 }
 
+/// A single render-publication snapshot for the native code-block controls.
+pub(crate) struct CodeBlockFrame<'a> {
+    pub(crate) revision: Revision,
+    pub(crate) scroll_y: f32,
+    pub(crate) scale: f32,
+    pub(crate) dpi: u32,
+    pub(crate) locale: Locale,
+    pub(crate) controls: &'a [ViewportCodeBlockControl],
+    pub(crate) source: &'a str,
+    pub(crate) copy_label: &'a str,
+    pub(crate) copied_label: &'a str,
+    pub(crate) background: COLORREF,
+    pub(crate) foreground: COLORREF,
+}
+
 pub(crate) struct CodeBlockControls {
     surface: HWND,
     rows: Vec<CodeBlockRow>,
@@ -323,20 +338,20 @@ impl CodeBlockControls {
             .map(|brush| (self.foreground_color, self.background_color, brush.0))
     }
 
-    pub(crate) fn sync(
-        &mut self,
-        revision: Revision,
-        scroll_y: f32,
-        scale: f32,
-        dpi: u32,
-        locale: Locale,
-        controls: &[ViewportCodeBlockControl],
-        source: &str,
-        copy_label: &str,
-        copied_label: &str,
-        background: COLORREF,
-        foreground: COLORREF,
-    ) -> Result<(), ShellError> {
+    pub(crate) fn sync(&mut self, frame: CodeBlockFrame<'_>) -> Result<(), ShellError> {
+        let CodeBlockFrame {
+            revision,
+            scroll_y,
+            scale,
+            dpi,
+            locale,
+            controls,
+            source,
+            copy_label,
+            copied_label,
+            background,
+            foreground,
+        } = frame;
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {

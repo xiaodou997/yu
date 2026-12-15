@@ -792,19 +792,19 @@ impl AppWindow {
             },
         );
         if let Some(code_blocks) = self.code_block_controls.as_mut() {
-            code_blocks.sync(
+            code_blocks.sync(crate::chrome::CodeBlockFrame {
                 revision,
-                viewport.scroll_y(),
+                scroll_y: viewport.scroll_y(),
                 scale,
                 dpi,
-                self.state.locale(),
-                &controls,
-                &source,
+                locale: self.state.locale(),
+                controls: &controls,
+                source: &source,
                 copy_label,
                 copied_label,
                 background,
                 foreground,
-            )?;
+            })?;
         }
         Ok(())
     }
