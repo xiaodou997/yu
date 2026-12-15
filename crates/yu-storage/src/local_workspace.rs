@@ -179,9 +179,7 @@ impl WorkspaceIndex {
             .filter_map(|file| {
                 let path = file.relative.to_lowercase();
                 let name = path.rsplit('/').next().unwrap_or(&path);
-                let score = if query.is_empty() {
-                    0
-                } else if name == query {
+                let score = if query.is_empty() || name == query {
                     0
                 } else if name.starts_with(&query) {
                     10
