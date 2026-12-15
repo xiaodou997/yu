@@ -215,7 +215,7 @@ mod tests {
         document.undo().expect("undo");
         assert_eq!(
             document.selection().ordered_range(),
-            TextRange::new(ByteOffset::new(4), ByteOffset::new(7)).unwrap()
+            TextRange::new(ByteOffset::new(4), ByteOffset::new(7)).expect("valid UTF-8 test range")
         );
     }
 
