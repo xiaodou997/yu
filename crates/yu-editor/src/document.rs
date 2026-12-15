@@ -399,10 +399,9 @@ impl EditorDocument {
         // update may reuse them only when the greedy matcher converges;
         // otherwise retain the full search for correctness.
         if let Some(state) = self.presentation.search.as_ref() {
-            self.presentation.search = Some(Arc::new(state.after_edit(
-                applied.result_snapshot(),
-                applied.change_set(),
-            )));
+            self.presentation.search = Some(Arc::new(
+                state.after_edit(applied.result_snapshot(), applied.change_set()),
+            ));
         }
         self.state.last_source_change = source_change_from_applied(&before_snapshot, &applied)?;
         Ok((applied, image_range))
@@ -6802,7 +6801,10 @@ prefix **羽🙂** suffix
         snapshot.merge_owned_into_layout_context(&mut owned);
         assert_eq!(owned.viewport_stats(), borrowed.viewport_stats());
         assert_eq!(owned.viewport_stats().measured(), 3);
-        assert_eq!(owned.viewport.height_index(), borrowed.viewport.height_index());
+        assert_eq!(
+            owned.viewport.height_index(),
+            borrowed.viewport.height_index()
+        );
         assert_eq!(
             owned.viewport.geometry_generation(),
             borrowed.viewport.geometry_generation()
@@ -6851,13 +6853,25 @@ prefix **羽🙂** suffix
             .expect("compatible origins");
         assert!(pending.context().current_layout_snapshot().is_none());
         pending.block_decorations(0).expect("resource discovery");
-        assert_eq!(pending.layout().geometry_version(), publication.geometry_version());
+        assert_eq!(
+            pending.layout().geometry_version(),
+            publication.geometry_version()
+        );
         pending.publish();
-        assert!(Arc::ptr_eq(owner.layout_snapshot.as_ref().expect("published"), &publication));
+        assert!(Arc::ptr_eq(
+            owner.layout_snapshot.as_ref().expect("published"),
+            &publication
+        ));
         assert_eq!(owner.viewport_stats(), legacy.viewport_stats());
         assert_eq!(owner.viewport_stats().measured(), 3);
-        assert_eq!(owner.viewport.height_index(), legacy.viewport.height_index());
-        assert_eq!(owner.viewport.geometry_generation(), legacy.viewport.geometry_generation());
+        assert_eq!(
+            owner.viewport.height_index(),
+            legacy.viewport.height_index()
+        );
+        assert_eq!(
+            owner.viewport.geometry_generation(),
+            legacy.viewport.geometry_generation()
+        );
         assert_eq!(owner.layout_cache_stats(), legacy.layout_cache_stats());
 
         let pending = rejected
@@ -6865,11 +6879,18 @@ prefix **羽🙂** suffix
             .expect("compatible origins");
         drop(pending);
         assert!(rejected.current_layout_snapshot().is_none());
-        assert_eq!(rejected.viewport.height_index(), legacy.viewport.height_index());
+        assert_eq!(
+            rejected.viewport.height_index(),
+            legacy.viewport.height_index()
+        );
         assert_eq!(rejected.layout_cache_stats(), legacy.layout_cache_stats());
 
         owner.set_resource_geometry_version(1);
-        assert!(owner.integrate_layout_for_publication(publication).is_none());
+        assert!(
+            owner
+                .integrate_layout_for_publication(publication)
+                .is_none()
+        );
     }
 
     #[test]
@@ -6885,11 +6906,21 @@ prefix **羽🙂** suffix
             .layout_snapshot_for_source(ByteOffset::ZERO, &WideShaper)
             .expect("owner first");
         let prefix = owner.viewport.height_index().prefix_height(1);
-        owner.viewport.set_block_height(0, prefix + 1000.0).expect("changed prefix");
-        assert!(owner.integrate_layout_for_publication(publication).is_none());
+        owner
+            .viewport
+            .set_block_height(0, prefix + 1000.0)
+            .expect("changed prefix");
+        assert!(
+            owner
+                .integrate_layout_for_publication(publication)
+                .is_none()
+        );
         assert!(owner.current_layout_snapshot().is_none());
         assert_eq!(owner.viewport_stats().measured(), 2);
-        assert_eq!(owner.viewport.height_index().prefix_height(1), prefix + 1000.0);
+        assert_eq!(
+            owner.viewport.height_index().prefix_height(1),
+            prefix + 1000.0
+        );
     }
 
     #[test]

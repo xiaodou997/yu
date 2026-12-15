@@ -5,8 +5,8 @@ use std::sync::{Arc, Weak};
 
 use yu_core::{ByteOffset, Document, Rect, Revision, TextRange};
 use yu_layout::{HeightIndex, HeightIndexError, LayoutConfig};
-use yu_markdown::{BlockKind, MarkdownDocument};
 use yu_markdown::html::HtmlIndex;
+use yu_markdown::{BlockKind, MarkdownDocument};
 use yu_text::{AnchorMapError, ChangeSet, TextSnapshot};
 
 use crate::LayoutBackend;
@@ -868,10 +868,13 @@ impl ViewportLayout {
                 len: self.entries.len(),
             }));
         };
-        let previous_height = self.heights.height(index).ok_or(HeightIndexError::OutOfBounds {
-            index,
-            len: self.heights.len(),
-        })?;
+        let previous_height = self
+            .heights
+            .height(index)
+            .ok_or(HeightIndexError::OutOfBounds {
+                index,
+                len: self.heights.len(),
+            })?;
         // Identical bits imply a zero Fenwick delta. Preserve signed-zero
         // changes, and validate both indexes even on the no-write path.
         if previous_height.to_bits() != height.to_bits() {
@@ -941,7 +944,9 @@ impl ViewportLayout {
 
     fn rebuild_index(&mut self) -> Result<(), ViewportError> {
         self.geometry_generation = self.geometry_generation.wrapping_add(1);
-        self.heights = Arc::new(HeightIndex::new(self.entries.iter().map(|entry| entry.height))?);
+        self.heights = Arc::new(HeightIndex::new(
+            self.entries.iter().map(|entry| entry.height),
+        )?);
         Ok(())
     }
 }
@@ -1028,7 +1033,11 @@ mod tests {
         assert_eq!(viewport.entries.len(), markdown.blocks().len());
         assert_eq!(
             viewport.stats().measured(),
-            viewport.entries.iter().filter(|entry| entry.measured).count()
+            viewport
+                .entries
+                .iter()
+                .filter(|entry| entry.measured)
+                .count()
         );
         for (entry, block) in viewport.entries.iter().zip(markdown.blocks()) {
             assert_eq!(entry.key.range, block.range());
@@ -1114,7 +1123,9 @@ mod tests {
         let mut viewport = ViewportLayout::default();
         viewport.sync(&first).expect("initial");
         let last = viewport.entries.len() - 1;
-        viewport.set_block_height(last, 42.0).expect("measure suffix");
+        viewport
+            .set_block_height(last, 42.0)
+            .expect("measure suffix");
         let generation = viewport.geometry_generation();
         let previous = viewport.projected_structure.clone().expect("identity");
         let applied = buffer
@@ -1138,7 +1149,8 @@ mod tests {
         assert_eq!(suffix.height, 42.0);
         assert_eq!(
             *viewport.heights,
-            HeightIndex::new(viewport.entries.iter().map(|entry| entry.height)).expect("final index")
+            HeightIndex::new(viewport.entries.iter().map(|entry| entry.height))
+                .expect("final index")
         );
     }
 
@@ -1152,7 +1164,10 @@ mod tests {
         let generation = viewport.geometry_generation();
         let entries = viewport.entries.clone();
         let applied = buffer
-            .apply(&Transaction::new(first.revision(), std::iter::empty::<Edit>()))
+            .apply(&Transaction::new(
+                first.revision(),
+                std::iter::empty::<Edit>(),
+            ))
             .expect("empty transaction");
         let incremental =
             yu_markdown::parse_incremental(&first, applied.result_snapshot(), applied.change_set())
@@ -1194,14 +1209,22 @@ mod tests {
         viewport.merge_missing(&snapshot).expect("identical merge");
         assert!(!viewport.set_block_height(0, 42.0).expect("unchanged"));
         assert!(viewport.set_block_height(0, f32::NAN).is_err());
-        assert!(viewport.set_block_height(viewport.entries.len(), 1.0).is_err());
+        assert!(
+            viewport
+                .set_block_height(viewport.entries.len(), 1.0)
+                .is_err()
+        );
         assert_eq!(viewport.geometry_generation(), generation);
         assert!(Arc::ptr_eq(&viewport.entries, &snapshot.entries));
         assert!(Arc::ptr_eq(&viewport.heights, &snapshot.heights));
 
         let last = viewport.entries.len() - 1;
         let estimate = viewport.entries[last].height;
-        assert!(viewport.set_block_height(last, estimate).expect("confirm estimate"));
+        assert!(
+            viewport
+                .set_block_height(last, estimate)
+                .expect("confirm estimate")
+        );
         assert!(!Arc::ptr_eq(&viewport.entries, &snapshot.entries));
         assert!(Arc::ptr_eq(&viewport.heights, &snapshot.heights));
         assert_eq!(snapshot.stats().measured(), 1);
@@ -1239,7 +1262,10 @@ mod tests {
         assert!(!viewport.set_block_height(0, 0.0).expect("positive zero"));
         assert_eq!(viewport.geometry_generation(), generation);
         assert_eq!(viewport.entries[0].height.to_bits(), 0.0_f32.to_bits());
-        assert_eq!(viewport.heights.height(0).map(f32::to_bits), Some(0.0_f32.to_bits()));
+        assert_eq!(
+            viewport.heights.height(0).map(f32::to_bits),
+            Some(0.0_f32.to_bits())
+        );
         assert_eq!(snapshot.entries[0].height.to_bits(), (-0.0_f32).to_bits());
         assert_eq!(
             snapshot.heights.height(0).map(f32::to_bits),
@@ -1281,10 +1307,13 @@ mod tests {
         owner.merge_missing(&worker).expect("complete merge");
         assert_eq!(owner.geometry_generation(), generation);
         assert_keys_match(&owner, &document);
-        owner.reconfigure(ViewportConfig::new(LayoutConfig::new(90.0, 12.0), 1.0, 0.0))
+        owner
+            .reconfigure(ViewportConfig::new(LayoutConfig::new(90.0, 12.0), 1.0, 0.0))
             .expect("resize");
         assert_eq!(owner.stats().measured(), 0);
-        owner.set_block_height(0, 10.0).expect("measure after resize");
+        owner
+            .set_block_height(0, 10.0)
+            .expect("measure after resize");
         owner.set_backend(LayoutBackend::Shaped).expect("backend");
         assert_eq!(owner.stats().measured(), 0);
         assert_keys_match(&owner, &document);

@@ -371,7 +371,11 @@ pub(crate) fn fold_lines(raw: &str) -> String {
         return raw.to_owned();
     }
     let mut output = String::new();
-    for line in raw.split(is_line_break).map(str::trim).filter(|line| !line.is_empty()) {
+    for line in raw
+        .split(is_line_break)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
         if !output.is_empty() {
             output.push(' ');
         }

@@ -7532,7 +7532,9 @@ fn macos_image_requests(
         .reference_definitions()
         .clone();
     macos_image_requests_from(&source, &definitions, block_indices, |index| {
-        session.session.block_decorations(index)
+        session
+            .session
+            .block_decorations(index)
             .map(|decorations| block_images(&decorations))
             .map_err(storage_status)
     })
@@ -8299,10 +8301,18 @@ fn macos_render_host_background_frame(
     state.visible_blocks = output.viewport_blocks.clone();
     state.visibility_revision = Some(revision);
     let source = integrated.context().snapshot();
-    let definitions = integrated.context().markdown().reference_definitions().clone();
-    let plan = macos_image_requests_from(&source, &definitions, &output.viewport_blocks, |index| {
-        integrated.block_decorations(index).map(block_images).map_err(status_from_editor_error)
-    })?;
+    let definitions = integrated
+        .context()
+        .markdown()
+        .reference_definitions()
+        .clone();
+    let plan =
+        macos_image_requests_from(&source, &definitions, &output.viewport_blocks, |index| {
+            integrated
+                .block_decorations(index)
+                .map(block_images)
+                .map_err(status_from_editor_error)
+        })?;
     state.image_resources.sync(
         plan,
         revision,
@@ -9818,8 +9828,15 @@ pub unsafe extern "C" fn yu_storage_session_visit_outline_items(
     };
     // SAFETY: all owned buffers remain live for this synchronous visitor.
     unsafe {
-        visit(context, rows.as_ptr(), rows.len(), text.as_ptr(), text.len(),
-            runs.as_ptr(), runs.len());
+        visit(
+            context,
+            rows.as_ptr(),
+            rows.len(),
+            text.as_ptr(),
+            text.len(),
+            runs.as_ptr(),
+            runs.len(),
+        );
     }
     YU_STORAGE_OK
 }
@@ -10174,7 +10191,15 @@ pub unsafe extern "C" fn yu_storage_session_visit_search_matches(
         Err(status) => return status,
     };
     // SAFETY: all owned buffers remain live for this synchronous visitor.
-    unsafe { visit(context, rows.as_ptr(), rows.len(), text.as_ptr(), text.len()) };
+    unsafe {
+        visit(
+            context,
+            rows.as_ptr(),
+            rows.len(),
+            text.as_ptr(),
+            text.len(),
+        )
+    };
     YU_STORAGE_OK
 }
 
@@ -17142,7 +17167,11 @@ mod tests {
     /// 由**装饰**剥掉、`🙂` 让字节偏移与 UTF-16 偏移给出两组不同的数字。
     #[test]
     fn ffi_outline_items_carry_the_hierarchy_and_the_panel_line() {
-        type Visits = Vec<(Vec<YuStorageOutlineItem>, Vec<u8>, Vec<YuStorageOutlineStyleRun>)>;
+        type Visits = Vec<(
+            Vec<YuStorageOutlineItem>,
+            Vec<u8>,
+            Vec<YuStorageOutlineStyleRun>,
+        )>;
         unsafe extern "C" fn record(
             context: *mut c_void,
             items: *const YuStorageOutlineItem,
@@ -17542,7 +17571,13 @@ mod tests {
         assert_eq!(ranges, [YuStorageAccessibilityRange::default(); 2]);
         assert_eq!(
             unsafe {
-                yu_storage_session_search_ranges(raw, 0, ranges.as_mut_ptr(), ranges.len(), &mut count)
+                yu_storage_session_search_ranges(
+                    raw,
+                    0,
+                    ranges.as_mut_ptr(),
+                    ranges.len(),
+                    &mut count,
+                )
             },
             YU_STORAGE_OK
         );
@@ -17574,7 +17609,10 @@ mod tests {
             );
             assert_eq!(found, 1);
             assert_eq!((output.start_utf16, output.end_utf16), expected);
-            assert_eq!(unsafe { &*raw }.session.selection().ordered_range(), selection.ordered_range());
+            assert_eq!(
+                unsafe { &*raw }.session.selection().ordered_range(),
+                selection.ordered_range()
+            );
         }
         assert_eq!(
             unsafe {

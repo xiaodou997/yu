@@ -76,8 +76,7 @@ impl ReferenceDefinitionIndex {
         let suffix = previous
             .definitions
             .partition_point(|definition| definition.source.start() < suffix_start);
-        let mut definitions =
-            Vec::with_capacity(prefix + previous.definitions.len() - suffix);
+        let mut definitions = Vec::with_capacity(prefix + previous.definitions.len() - suffix);
         definitions.extend_from_slice(&previous.definitions[..prefix]);
         definitions.extend(
             middle

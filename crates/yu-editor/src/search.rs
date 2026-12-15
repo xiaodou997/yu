@@ -122,9 +122,8 @@ impl SearchState {
             revision: snapshot.revision(),
             query: self.query.clone(),
             options: self.options,
-            matches: matches.unwrap_or_else(|| {
-                find_matches(snapshot.as_str(), &self.query, self.options)
-            }),
+            matches: matches
+                .unwrap_or_else(|| find_matches(snapshot.as_str(), &self.query, self.options)),
         }
     }
 
@@ -146,7 +145,9 @@ impl SearchState {
             .map_or(ByteOffset::ZERO, |hit| hit.end());
         // Any candidate that starts earlier than this context and after the
         // retained prefix ends was unchanged and could not have been a hit.
-        let start = prefix_end.get().max(old.start().get().saturating_sub(context));
+        let start = prefix_end
+            .get()
+            .max(old.start().get().saturating_sub(context));
         // The old greedy matcher has no hit crossing this cut in the suffix.
         let old_cut = self.matches[..suffix]
             .last()
@@ -521,7 +522,8 @@ mod tests {
             ("a\r\na\r\n", "\r\n"),
             ("none", "longer than source"),
         ] {
-            let boundaries: Vec<_> = source.char_indices()
+            let boundaries: Vec<_> = source
+                .char_indices()
                 .map(|(offset, _)| offset)
                 .chain(std::iter::once(source.len()))
                 .collect();
@@ -530,14 +532,17 @@ mod tests {
                     for insert in ["", "a", "ab", "🙂", "\r\n"] {
                         let mut buffer = TextBuffer::new(source);
                         let before = SearchState::new(&buffer.snapshot(), query);
-                        let applied = buffer.apply(&Transaction::new(
-                            buffer.revision(),
-                            [Edit::new(range(start as u64, end as u64), insert)],
-                        )).expect("edit");
+                        let applied = buffer
+                            .apply(&Transaction::new(
+                                buffer.revision(),
+                                [Edit::new(range(start as u64, end as u64), insert)],
+                            ))
+                            .expect("edit");
                         let next = applied.result_snapshot();
                         let actual = before.after_edit(next, applied.change_set());
                         assert_eq!(
-                            actual, SearchState::new(next, query),
+                            actual,
+                            SearchState::new(next, query),
                             "{source:?} {query:?} {start}..{end} {insert:?}"
                         );
                     }
@@ -551,27 +556,42 @@ mod tests {
         let source = format!("needle\n{}\nneedle\n", "ordinary text羽🙂\n".repeat(4_000));
         let mut buffer = TextBuffer::new(source);
         let before = SearchState::new(&buffer.snapshot(), "needle");
-        let applied = buffer.apply(&Transaction::new(
-            buffer.revision(),
-            [Edit::new(range(9, 9), "more ")],
-        )).expect("local edit");
+        let applied = buffer
+            .apply(&Transaction::new(
+                buffer.revision(),
+                [Edit::new(range(9, 9), "more ")],
+            ))
+            .expect("local edit");
         let next = applied.result_snapshot();
-        assert!(before.literal_edit_matches(next, applied.change_set().changes()[0]).is_some());
+        assert!(
+            before
+                .literal_edit_matches(next, applied.change_set().changes()[0])
+                .is_some()
+        );
         let actual = before.after_edit(next, applied.change_set());
         assert_eq!(
-            retained_snapshot_stats(std::slice::from_ref(next)).materialized_buffers(), 0
+            retained_snapshot_stats(std::slice::from_ref(next)).materialized_buffers(),
+            0
         );
         assert_eq!(actual, SearchState::new(next, "needle"));
 
         let mut buffer = TextBuffer::new("aaaaaa");
         let before = SearchState::new(&buffer.snapshot(), "aa");
-        let applied = buffer.apply(&Transaction::new(
-            buffer.revision(), [Edit::new(range(0, 0), "a")],
-        )).expect("overlap");
+        let applied = buffer
+            .apply(&Transaction::new(
+                buffer.revision(),
+                [Edit::new(range(0, 0), "a")],
+            ))
+            .expect("overlap");
         let next = applied.result_snapshot();
-        assert!(before.literal_edit_matches(next, applied.change_set().changes()[0]).is_none());
+        assert!(
+            before
+                .literal_edit_matches(next, applied.change_set().changes()[0])
+                .is_none()
+        );
         assert_eq!(
-            before.after_edit(next, applied.change_set()), SearchState::new(next, "aa")
+            before.after_edit(next, applied.change_set()),
+            SearchState::new(next, "aa")
         );
     }
 
@@ -579,37 +599,53 @@ mod tests {
     fn search_updates_keep_complex_options_and_multi_edit_fallbacks() {
         for options in [
             SearchOptions::default(),
-            SearchOptions { match_case: false, whole_words: false },
-            SearchOptions { match_case: false, whole_words: true },
-            SearchOptions { match_case: true, whole_words: true },
+            SearchOptions {
+                match_case: false,
+                whole_words: false,
+            },
+            SearchOptions {
+                match_case: false,
+                whole_words: true,
+            },
+            SearchOptions {
+                match_case: true,
+                whole_words: true,
+            },
         ] {
             let mut buffer = TextBuffer::new("Straße STRASSE");
             let before = SearchState::with_options(&buffer.snapshot(), "strasse", options);
-            let applied = buffer.apply(&Transaction::new(
-                buffer.revision(),
-                [Edit::new(range(0, 0), "x"), Edit::new(range(8, 8), "y")],
-            )).expect("multi edit");
+            let applied = buffer
+                .apply(&Transaction::new(
+                    buffer.revision(),
+                    [Edit::new(range(0, 0), "x"), Edit::new(range(8, 8), "y")],
+                ))
+                .expect("multi edit");
             let next = applied.result_snapshot();
             assert_eq!(
                 before.after_edit(next, applied.change_set()),
                 SearchState::with_options(next, "strasse", options)
             );
             let before = SearchState::with_options(next, "strasse", options);
-            let applied = buffer.apply(&Transaction::new(
-                buffer.revision(), std::iter::empty::<Edit>(),
-            )).expect("empty edit");
+            let applied = buffer
+                .apply(&Transaction::new(
+                    buffer.revision(),
+                    std::iter::empty::<Edit>(),
+                ))
+                .expect("empty edit");
             let next = applied.result_snapshot();
             let actual = before.after_edit(next, applied.change_set());
             assert_eq!(actual.revision(), next.revision());
             assert_eq!(actual.matches(), before.matches());
             assert_eq!(
-                retained_snapshot_stats(std::slice::from_ref(next)).materialized_buffers(), 0
+                retained_snapshot_stats(std::slice::from_ref(next)).materialized_buffers(),
+                0
             );
         }
         let source = snapshot("not empty");
         assert!(SearchState::new(&source, "").is_empty());
         assert_eq!(
-            retained_snapshot_stats(std::slice::from_ref(&source)).materialized_buffers(), 0
+            retained_snapshot_stats(std::slice::from_ref(&source)).materialized_buffers(),
+            0
         );
     }
 

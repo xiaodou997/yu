@@ -841,8 +841,13 @@ fn parse_incremental_semantic(
     // A materialized empty HTML index proves that neither reused slice can
     // contain an HTML block (even malformed HTML blocks have region entries).
     // Check only the newly scanned records before moving them into the splice.
-    let no_html_blocks = previous.html.get().is_some_and(|index| index.regions.is_empty())
-        && middle.iter().all(|record| record.block.kind() != BlockKind::HtmlBlock);
+    let no_html_blocks = previous
+        .html
+        .get()
+        .is_some_and(|index| index.regions.is_empty())
+        && middle
+            .iter()
+            .all(|record| record.block.kind() != BlockKind::HtmlBlock);
     let blocks = BlockSequence::assemble(
         (&previous.blocks, 0..reparse_index),
         middle,
@@ -2523,7 +2528,9 @@ mod tests {
             let mut buffer = TextBuffer::new(source);
             let previous = parse(&buffer.snapshot());
             assert!(previous.html_regions().regions.is_empty());
-            let old_identity = previous.projected_structure_identity().expect("old projection");
+            let old_identity = previous
+                .projected_structure_identity()
+                .expect("old projection");
             let start = source.find("body").expect("fixture") as u64;
             let range = TextRange::new(ByteOffset::new(start), ByteOffset::new(start + 4))
                 .expect("ordered range");
@@ -2534,29 +2541,34 @@ mod tests {
                 ))
                 .expect("edit");
             let snapshot = applied.result_snapshot();
-            let incremental = parse_incremental(&previous, snapshot, applied.change_set())
-                .expect("incremental");
+            let incremental =
+                parse_incremental(&previous, snapshot, applied.change_set()).expect("incremental");
             let next = incremental.document();
             let full = parse(snapshot);
             assert!(incremental.reused_prefix_blocks() > 0);
             if replacement.starts_with('<') {
-                assert!(next.html.get().is_none(), "new HTML requires normal discovery");
+                assert!(
+                    next.html.get().is_none(),
+                    "new HTML requires normal discovery"
+                );
                 assert!(!next.html_regions().regions.is_empty());
             } else {
-                assert!(next.html.get().is_some(), "verified empty index already built");
+                assert!(
+                    next.html.get().is_some(),
+                    "verified empty index already built"
+                );
                 assert!(next.html_regions().regions.is_empty());
                 assert_eq!(
-                    retained_snapshot_stats(std::slice::from_ref(snapshot))
-                        .materialized_buffers(),
+                    retained_snapshot_stats(std::slice::from_ref(snapshot)).materialized_buffers(),
                     0
                 );
             }
             assert_eq!(next.html_regions().revision, next.revision());
             assert_eq!(next.html_regions(), full.html_regions());
             assert_eq!(next.semantic_html_regions(), full.semantic_html_regions());
-            assert!(!old_identity.ptr_eq(
-                &next.projected_structure_identity().expect("new projection")
-            ));
+            assert!(
+                !old_identity.ptr_eq(&next.projected_structure_identity().expect("new projection"))
+            );
         }
     }
 

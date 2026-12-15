@@ -648,7 +648,9 @@ impl LayoutContext {
     }
 
     pub(super) fn block_at_source(&self, offset: ByteOffset) -> Option<yu_markdown::Block> {
-        self.markdown.blocks().get(self.block_index_for_source(offset)?)
+        self.markdown
+            .blocks()
+            .get(self.block_index_for_source(offset)?)
     }
 
     /// Returns the parser block that can host the active composition without

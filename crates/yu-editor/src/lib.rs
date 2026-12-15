@@ -50,8 +50,8 @@ pub use command::{
 pub use decorations::{DecorationCache, DecorationCacheStats, DecorationError};
 pub use document::{
     EditorDocument, EditorDocumentError, EditorRenderSnapshot, EditorState, ImageProperties,
-    IntegratedLayoutPublication, LayoutContext, LayoutQuery, LayoutSnapshot, SnapshotBlock, SnapshotContainer,
-    TableColumnWidthRecord,
+    IntegratedLayoutPublication, LayoutContext, LayoutQuery, LayoutSnapshot, SnapshotBlock,
+    SnapshotContainer, TableColumnWidthRecord,
 };
 pub use image::{
     CheckboxPlacement, ImagePlacement, ImageReference, PlacedWidget, local_image_markdown,

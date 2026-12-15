@@ -129,14 +129,18 @@ fn reference_splices_preserve_ranges_hashes_and_first_match() {
         if case < 2 {
             assert!(incremental.reused_prefix_blocks() > 0);
             assert!(incremental.reused_suffix_blocks() > 0);
-            assert_eq!(actual.fingerprint(), previous.reference_definitions().fingerprint());
+            assert_eq!(
+                actual.fingerprint(),
+                previous.reference_definitions().fingerprint()
+            );
         }
         if case == 3 {
             let duplicate = actual.definitions().first().expect("remaining definition");
             let resolved = actual.lookup(snapshot, duplicate.label()).expect("lookup");
             let destination = resolved.destination();
             assert_eq!(
-                &snapshot.as_str()[destination.start().get() as usize..destination.end().get() as usize],
+                &snapshot.as_str()
+                    [destination.start().get() as usize..destination.end().get() as usize],
                 "/second"
             );
         }

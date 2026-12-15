@@ -439,9 +439,13 @@ mod height_index_tests {
                 sequential.add(position, f64::from(height));
             }
             let constructed = HeightIndex::new(values).expect("valid heights");
-            assert!(constructed.tree.iter().map(|v| v.to_bits()).eq(
-                sequential.tree.iter().map(|v| v.to_bits())
-            ));
+            assert!(
+                constructed
+                    .tree
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(sequential.tree.iter().map(|v| v.to_bits()))
+            );
             assert_eq!(constructed.values, sequential.values);
         }
     }

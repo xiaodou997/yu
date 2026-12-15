@@ -427,7 +427,9 @@ impl RenderPlanBuilder {
                                 page,
                                 width,
                                 height,
-                                pixels: atlas.shared_page_pixels(page).map_err(RenderError::Atlas)?,
+                                pixels: atlas
+                                    .shared_page_pixels(page)
+                                    .map_err(RenderError::Atlas)?,
                                 fingerprint: fingerprint.hash,
                             });
                             next_pages.insert(page, fingerprint);
@@ -847,7 +849,9 @@ mod tests {
         ));
         let before = upload.pixels().to_vec();
         plans.reset();
-        let repeated = plans.build(&first_scene, &atlas).expect("self-contained plan");
+        let repeated = plans
+            .build(&first_scene, &atlas)
+            .expect("self-contained plan");
         assert_eq!(repeated.uploads().len(), 1);
         assert!(Arc::ptr_eq(&upload.pixels, &repeated.uploads()[0].pixels));
 
@@ -860,7 +864,10 @@ mod tests {
         assert_eq!(upload.pixels(), before.as_slice());
         assert_ne!(upload.pixels(), updated.pixels());
         assert_ne!(upload.fingerprint(), updated.fingerprint());
-        assert_eq!(updated.pixels(), atlas.page_pixels(0).expect("updated page"));
+        assert_eq!(
+            updated.pixels(),
+            atlas.page_pixels(0).expect("updated page")
+        );
 
         let empty_key = GlyphRasterKey::new(FontFaceId::from_raw(2), GlyphId::from_raw(3), 14.0)
             .expect("empty key");
