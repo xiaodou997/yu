@@ -27,6 +27,9 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
+      - name: Select pinned Xcode
+        if: runner.os == 'macOS'
+        run: sh tools/select-ci-xcode.sh
       - name: Install Metal toolchain
         if: runner.os == 'macOS'
         run: tools/ensure-metal-toolchain.sh
@@ -85,6 +88,9 @@ jobs:
     runs-on: ${{ vars.YU_MACOS_RUNNER || 'xcode-27' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Select pinned Xcode
+        if: runner.os == 'macOS'
+        run: sh tools/select-ci-xcode.sh
       - name: Install Metal toolchain
         if: runner.os == 'macOS'
         run: tools/ensure-metal-toolchain.sh
@@ -99,6 +105,9 @@ jobs:
     runs-on: ${{ vars.YU_MACOS_RUNNER || 'xcode-27' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Select pinned Xcode
+        if: runner.os == 'macOS'
+        run: sh tools/select-ci-xcode.sh
       - name: Install Metal toolchain
         if: runner.os == 'macOS'
         run: tools/ensure-metal-toolchain.sh

@@ -1,4 +1,6 @@
 //! Native file switcher over the shared metadata-only, cancellable index.
+#![cfg(target_os = "windows")]
+
 use crate::chrome::Font;
 use crate::locale::WorkspaceText as Text;
 use crate::{Locale, ShellError, Strings, WindowMetrics};

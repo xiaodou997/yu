@@ -44,6 +44,9 @@ CORE = "crates/yu-core/src/geometry.rs"
 # 视觉坐标的整数量（纹理坐标、图片自身的像素尺寸）。
 REGISTERED: dict[str, str] = {
     "crates/yu-storage-ffi/src/lib.rs:YuStorageSourceBounds": "Document 逻辑坐标，AX 文本范围边界随 C ABI 平铺",
+    "crates/yu-storage-ffi/src/lib.rs:YuStorageCodeBlockControl": (
+        "Document 逻辑坐标，代码块工具栏和复制目标边界随 C ABI 平铺"
+    ),
     "crates/yu-storage-ffi/src/lib.rs:YuStorageTaskCheckboxHit": "Document 逻辑坐标，随 C ABI 平铺",
     "crates/yu-storage-ffi/src/lib.rs:YuStorageTableResizeAccessibilityDivider": (
         "Document 逻辑坐标，AX 分隔线几何随 C ABI 平铺"
@@ -92,18 +95,30 @@ def scan(path: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
     name: str | None = None
     start = 0
     fields: set[str] = set()
-    in_test = False
+    test_module_indent: int | None = None
+    pending_test = False
 
     lines = (ROOT / path).read_text(encoding="utf-8", errors="replace").split("\n")
     for number, line in enumerate(lines, start=1):
-        if re.match(r"^\s*(#\[cfg\(test\)\]|mod tests\b)", line):
-            in_test = True
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if test_module_indent is not None and indent == test_module_indent and stripped == "}":
+            test_module_indent = None
+        if re.fullmatch(r"#\[cfg\(test\)\]", stripped):
+            pending_test = True
+            continue
+        if not stripped or stripped.startswith(("//", "#[")):
+            continue
+        test_item, pending_test = pending_test, False
+        module = re.match(r"mod\s+(\w+)\s*\{\s*$", stripped)
+        if test_module_indent is None and module and (test_item or module.group(1) == "tests"):
+            test_module_indent = indent
         match = STRUCT.match(line)
         if match is not None:
             if name is not None and {"width", "height"} <= fields:
                 quadruples.append((start, name))
             name, start, fields = match.group(1), number, set()
-            if not in_test:
+            if test_module_indent is None and not test_item:
                 reserved_match = RESERVED.match(line)
                 if reserved_match is not None:
                     reserved.append((number, reserved_match.group(1)))
